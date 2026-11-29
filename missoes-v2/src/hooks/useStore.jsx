@@ -2,10 +2,11 @@ import { createContext, useContext, useState, useEffect, useCallback, useMemo } 
 import { db } from '../config/firebase'
 import {
   doc, getDoc, setDoc, deleteDoc, collection, onSnapshot,
-  query, orderBy, limit, serverTimestamp, runTransaction, getDocs
+  query, orderBy, limit, serverTimestamp, runTransaction, getDocs, writeBatch
 } from 'firebase/firestore'
 import { useAuth } from './useAuth'
 import { weekKey, monthKey, normalizeWeekKeyLoose, nowHuman, STORE_MAP, normalizePersonKey, digitsOnly } from '../utils/constants'
+import { shiftMonthISO, splitInstallmentAmounts } from '../utils/financeUtils'
 
 const StoreContext = createContext(null)
 
@@ -44,6 +45,8 @@ export function StoreProvider({ children }) {
   const [financeMonthsAll, setFinanceMonthsAll] = useState([])
   const [financeDaysAll, setFinanceDaysAll] = useState([])
   const [rawFinancePayrollAll, setFinancePayrollAll] = useState([])
+  const [financeCreditCardsAll, setFinanceCreditCardsAll] = useState([])
+  const [financeCreditExpensesAll, setFinanceCreditExpensesAll] = useState([])
   const [otherStoreRegistry, setOtherStoreRegistry] = useState({ names: [], cpfs: [] })
   const [loading, setLoading] = useState(true)
   // Refs
@@ -133,6 +136,8 @@ export function StoreProvider({ children }) {
     setFinanceMonthsAll([])
     setFinanceDaysAll([])
     setFinancePayrollAll([])
+    setFinanceCreditCardsAll([])
+    setFinanceCreditExpensesAll([])
 
     // Cross-store employee isolation between Bogados and other stores
     const conflictingStoreIds = storeId === 'loja_bogados'
@@ -339,10 +344,32 @@ export function StoreProvider({ children }) {
         docs.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || ((b.updatedAtMs || 0) - (a.updatedAtMs || 0)))
         setFinancePayrollAll(docs)
       }, (err) => console.warn('finance_payroll snapshot error:', err)))
+
+      const finCardsQ = query(colRef('state/finance_credit_cards/items'))
+      unsubs.push(onSnapshot(finCardsQ, (qs) => {
+        if (cancelled) return
+        const docs = qs.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(d => !d.storeId || d.storeId === storeId)
+        docs.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')))
+        setFinanceCreditCardsAll(docs)
+      }, (err) => console.warn('finance_credit_cards snapshot error:', err)))
+
+      const finCreditExpQ = query(colRef('state/finance_credit_expenses/items'))
+      unsubs.push(onSnapshot(finCreditExpQ, (qs) => {
+        if (cancelled) return
+        const docs = qs.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(d => !d.storeId || d.storeId === storeId)
+        docs.sort((a, b) => String(b.purchaseDate || '').localeCompare(String(a.purchaseDate || '')) || ((b.updatedAtMs || 0) - (a.updatedAtMs || 0)))
+        setFinanceCreditExpensesAll(docs)
+      }, (err) => console.warn('finance_credit_expenses snapshot error:', err)))
     } else {
       setFinanceMonthsAll([])
       setFinanceDaysAll([])
       setFinancePayrollAll([])
+      setFinanceCreditCardsAll([])
+      setFinanceCreditExpensesAll([])
     }
 
     setLoading(false)
@@ -765,6 +792,183 @@ export function StoreProvider({ children }) {
     await deleteDoc(doc(db, 'stores', storeId, 'state/finance_payroll/items', id))
   }
 
+  // ===== Credit Card Management CRUD (100% isolated per storeId) =====
+  async function saveCreditCardConfig(cardData) {
+    if (!storeId) throw new Error('Loja não identificada')
+    const cardId = cardData.id || ('card_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6))
+    const ref = doc(db, 'stores', storeId, 'state/finance_credit_cards/items', cardId)
+    const clean = JSON.parse(JSON.stringify({
+      id: cardId,
+      storeId,
+      name: String(cardData.name || '').trim(),
+      closingDay: cardData.closingDay ? Number(cardData.closingDay) : '',
+      dueDay: cardData.dueDay ? Number(cardData.dueDay) : '',
+      limitAmount: Math.max(0, Number(cardData.limitAmount) || 0),
+      updatedBy: currentUser || 'GERENTE',
+      updatedAtMs: Date.now()
+    }))
+    await setDoc(ref, { ...clean, updatedAt: serverTimestamp() }, { merge: true })
+    return cardId
+  }
+
+  async function deleteCreditCardConfig(id) {
+    await deleteDoc(doc(db, 'stores', storeId, 'state/finance_credit_cards/items', id))
+  }
+
+  async function saveCreditCardExpense(expData) {
+    if (!storeId) throw new Error('Loja não identificada')
+
+    // Single item edit mode
+    if (expData.id) {
+      const ref = doc(db, 'stores', storeId, 'state/finance_credit_expenses/items', expData.id)
+      const clean = JSON.parse(JSON.stringify({
+        id: expData.id,
+        storeId,
+        purchaseGroupId: expData.purchaseGroupId || expData.id,
+        purchaseDate: String(expData.purchaseDate || '').trim(),
+        invoiceMonth: String(expData.invoiceMonth || '').trim(),
+        cardName: String(expData.cardName || 'Cartão Principal').trim(),
+        category: expData.category || 'outros',
+        description: String(expData.description || 'Compra no Crédito').trim(),
+        amount: Math.max(0, Number(expData.amount) || 0),
+        totalPurchaseAmount: Math.max(0, Number(expData.totalPurchaseAmount ?? expData.amount) || 0),
+        installmentIndex: Number(expData.installmentIndex) || 1,
+        installmentCount: Number(expData.installmentCount) || 1,
+        status: expData.status || 'open',
+        paidAtDate: String(expData.paidAtDate || ''),
+        notes: String(expData.notes || '').trim(),
+        updatedBy: currentUser || 'GERENTE',
+        updatedAtMs: Date.now()
+      }))
+      await setDoc(ref, { ...clean, updatedAt: serverTimestamp() }, { merge: true })
+      return [expData.id]
+    }
+
+    // New purchase (1x or N installments atomically written across monthly invoices)
+    const count = Math.max(1, Math.min(48, parseInt(expData.installmentCount, 10) || 1))
+    const totalVal = Math.max(0, Number(expData.totalPurchaseAmount ?? expData.amount) || 0)
+    const firstInvoiceMonth = String(expData.invoiceMonth || String(expData.purchaseDate || '').slice(0, 7)).trim()
+    const amounts = splitInstallmentAmounts(totalVal, count)
+    const groupId = 'ccgrp_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)
+    const batch = writeBatch(db)
+    const createdIds = []
+    const nowMs = Date.now()
+    const human = nowHuman()
+
+    amounts.forEach((instAmt, idx) => {
+      const itemId = `${groupId}_${String(idx + 1).padStart(2, '0')}`
+      const targetMonth = shiftMonthISO(firstInvoiceMonth, idx)
+      const ref = doc(db, 'stores', storeId, 'state/finance_credit_expenses/items', itemId)
+      const clean = JSON.parse(JSON.stringify({
+        id: itemId,
+        storeId,
+        purchaseGroupId: groupId,
+        purchaseDate: String(expData.purchaseDate || '').trim(),
+        invoiceMonth: targetMonth,
+        cardName: String(expData.cardName || 'Cartão Principal').trim(),
+        category: expData.category || 'outros',
+        description: String(expData.description || 'Compra no Crédito').trim(),
+        amount: instAmt,
+        totalPurchaseAmount: totalVal,
+        installmentIndex: idx + 1,
+        installmentCount: count,
+        status: expData.status || 'open',
+        paidAtDate: '',
+        notes: String(expData.notes || '').trim(),
+        updatedBy: currentUser || 'GERENTE',
+        createdAtHuman: human,
+        updatedAtMs: nowMs + idx
+      }))
+      batch.set(ref, {
+        ...clean,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      })
+      createdIds.push(itemId)
+    })
+
+    await batch.commit()
+    return createdIds
+  }
+
+  async function deleteCreditCardExpense(itemOrId, deleteAllInstallments = false) {
+    if (!storeId) return
+    const targetId = typeof itemOrId === 'string' ? itemOrId : itemOrId?.id
+    const groupId = typeof itemOrId === 'object' ? itemOrId?.purchaseGroupId : null
+
+    if (deleteAllInstallments && groupId) {
+      const siblings = financeCreditExpensesAll.filter(x => x.purchaseGroupId === groupId)
+      if (siblings.length > 1) {
+        const batch = writeBatch(db)
+        siblings.forEach(s => {
+          batch.delete(doc(db, 'stores', storeId, 'state/finance_credit_expenses/items', s.id))
+        })
+        await batch.commit()
+        return
+      }
+    }
+    if (targetId) {
+      await deleteDoc(doc(db, 'stores', storeId, 'state/finance_credit_expenses/items', targetId))
+    }
+  }
+
+  async function settleCreditCardInvoice({
+    invoiceMonth,
+    cardName = '',
+    paymentDate,
+    deductFromStoreCashbox = true,
+    paymentChannel = 'pix'
+  }) {
+    if (!storeId) throw new Error('Loja não identificada')
+    const targetItems = financeCreditExpensesAll.filter(x => {
+      if (x.invoiceMonth !== invoiceMonth) return false
+      if (x.status === 'paid') return false
+      if (cardName && cardName !== 'ALL' && x.cardName !== cardName) return false
+      return true
+    })
+    if (targetItems.length === 0) return { count: 0, total: 0 }
+
+    const totalToPay = Math.round(targetItems.reduce((s, x) => s + (Number(x.amount) || 0), 0) * 100) / 100
+    const batch = writeBatch(db)
+    const nowMs = Date.now()
+
+    targetItems.forEach(item => {
+      const ref = doc(db, 'stores', storeId, 'state/finance_credit_expenses/items', item.id)
+      batch.set(ref, {
+        status: 'paid',
+        paidAtDate: paymentDate,
+        updatedBy: currentUser || 'GERENTE',
+        updatedAtMs: nowMs,
+        updatedAt: serverTimestamp()
+      }, { merge: true })
+    })
+
+    await batch.commit()
+
+    // Optionally launch the consolidated invoice payment into that day's Store Cashbox outflows
+    if (deductFromStoreCashbox && totalToPay > 0 && paymentDate) {
+      const existingDay = financeDaysAll.find(d => d.date === paymentDate)
+      const labelCard = cardName && cardName !== 'ALL' ? cardName : 'Cartões'
+      const newOutflow = {
+        id: 'out_cc_' + Date.now().toString(36),
+        category: 'boletos',
+        name: `Fatura Cartão (${labelCard}) - Ref. ${invoiceMonth}`,
+        amount: totalToPay,
+        paymentMethod: paymentChannel || 'pix',
+        notes: `${targetItems.length} lançamentos contabilizados`
+      }
+      await saveFinanceDay({
+        date: paymentDate,
+        inflows: existingDay?.inflows || { credito: 0, debito: 0, voucher: 0, pix: 0, dinheiro: 0 },
+        extraInflows: existingDay?.extraInflows || [],
+        outflows: [...(existingDay?.outflows || []), newOutflow],
+        notes: existingDay?.notes || ''
+      })
+    }
+
+    return { count: targetItems.length, total: totalToPay }
+  }
+
   async function incrementEmployeePoints(user, amount) {
     const ref = stateRef('scores')
     const snap = await getDoc(ref)
@@ -801,6 +1005,8 @@ export function StoreProvider({ children }) {
       financeMonthsAll, saveFinanceMonth, deleteFinanceMonth,
       financeDaysAll, saveFinanceDay, deleteFinanceDay,
       financePayrollAll, saveFinancePayroll, deleteFinancePayroll,
+      financeCreditCardsAll, saveCreditCardConfig, deleteCreditCardConfig,
+      financeCreditExpensesAll, saveCreditCardExpense, deleteCreditCardExpense, settleCreditCardInvoice,
       isForbiddenCrossStoreEmployee,
       cfgRef, stateRef, colRef
     }}>

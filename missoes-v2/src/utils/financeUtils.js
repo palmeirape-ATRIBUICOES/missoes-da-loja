@@ -32,6 +32,98 @@ export const PAYMENT_CHANNELS = [
   { key: 'cartao', label: 'Cartão Corporativo' }
 ]
 
+export const CREDIT_CARD_CATEGORIES = [
+  { key: 'fornecedores', label: 'Fornecedores / Mercadorias', icon: '🚚', color: '#6366f1', badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  { key: 'insumos', label: 'Atacado / Insumos Padaria', icon: '🛒', color: '#10b981', badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  { key: 'equipamentos', label: 'Equipamentos & Manutenção', icon: '🛠️', color: '#f59e0b', badgeClass: 'bg-amber-50 text-amber-700 border-amber-200' },
+  { key: 'embalagens', label: 'Embalagens & Descartáveis', icon: '📦', color: '#0ea5e9', badgeClass: 'bg-sky-50 text-sky-700 border-sky-200' },
+  { key: 'combustivel', label: 'Combustível & Transporte', icon: '⛽', color: '#f97316', badgeClass: 'bg-orange-50 text-orange-700 border-orange-200' },
+  { key: 'servicos', label: 'Assinaturas, Internet & Sistemas', icon: '💻', color: '#8b5cf6', badgeClass: 'bg-violet-50 text-violet-700 border-violet-200' },
+  { key: 'outros', label: 'Outros Gastos no Crédito', icon: '💳', color: '#64748b', badgeClass: 'bg-slate-100 text-slate-700 border-slate-200' }
+]
+
+export const DEFAULT_CREDIT_CARDS = [
+  'Cartão Principal',
+  'Nubank',
+  'Itaú',
+  'Santander',
+  'Inter',
+  'Bradesco',
+  'Mercado Pago',
+  'Banco do Brasil',
+  'Caixa',
+  'C6 Bank'
+]
+
+export function getCreditCatMeta(catKey) {
+  return CREDIT_CARD_CATEGORIES.find(c => c.key === catKey) || CREDIT_CARD_CATEGORIES[CREDIT_CARD_CATEGORIES.length - 1]
+}
+
+export function splitInstallmentAmounts(totalAmount, count) {
+  const n = Math.max(1, Math.min(48, parseInt(count, 10) || 1))
+  const total = Math.max(0, Math.round((Number(totalAmount) || 0) * 100) / 100)
+  if (n === 1) return [total]
+  const base = Math.floor((total / n) * 100) / 100
+  const first = Math.round((total - base * (n - 1)) * 100) / 100
+  return [first, ...Array(n - 1).fill(base)]
+}
+
+export function computeCreditMonthMetrics(monthKeyStr, creditExpensesAll = [], creditCardsAll = []) {
+  const items = (creditExpensesAll || [])
+    .filter(x => x.invoiceMonth === monthKeyStr)
+    .sort((a, b) => String(b.purchaseDate || '').localeCompare(String(a.purchaseDate || '')) || ((b.updatedAtMs || 0) - (a.updatedAtMs || 0)))
+
+  let totalInvoice = 0
+  let totalOpen = 0
+  let totalPaid = 0
+  const byCategory = {}
+  const byCardMap = new Map()
+
+  CREDIT_CARD_CATEGORIES.forEach(c => { byCategory[c.key] = 0 })
+
+  items.forEach(item => {
+    const amt = Number(item.amount) || 0
+    totalInvoice += amt
+    if (item.status === 'paid') totalPaid += amt
+    else totalOpen += amt
+
+    const catKey = byCategory[item.category] !== undefined ? item.category : 'outros'
+    byCategory[catKey] += amt
+
+    const cName = String(item.cardName || 'Cartão Principal').trim()
+    const prev = byCardMap.get(cName) || { cardName: cName, total: 0, open: 0, paid: 0, count: 0 }
+    prev.total += amt
+    if (item.status === 'paid') prev.paid += amt
+    else prev.open += amt
+    prev.count += 1
+    byCardMap.set(cName, prev)
+  })
+
+  // Attach configured limits if custom card exists
+  const cardMetaMap = new Map((creditCardsAll || []).map(c => [String(c.name || '').trim().toUpperCase(), c]))
+  const byCard = Array.from(byCardMap.values())
+    .map(entry => {
+      const meta = cardMetaMap.get(entry.cardName.toUpperCase()) || null
+      return {
+        ...entry,
+        limitAmount: Number(meta?.limitAmount || 0),
+        closingDay: meta?.closingDay || '',
+        dueDay: meta?.dueDay || ''
+      }
+    })
+    .sort((a, b) => b.total - a.total)
+
+  return {
+    monthKey: monthKeyStr,
+    items,
+    totalInvoice: Math.round(totalInvoice * 100) / 100,
+    totalOpen: Math.round(totalOpen * 100) / 100,
+    totalPaid: Math.round(totalPaid * 100) / 100,
+    byCategory,
+    byCard
+  }
+}
+
 const MONTH_NAMES_PT = [
   'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
   'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'

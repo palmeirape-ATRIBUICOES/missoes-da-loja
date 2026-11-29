@@ -79,6 +79,7 @@ function ConfigPage() { const n = useNavigate(); return <Config onBack={() => n(
 function FeedbackPage() { const n = useNavigate(); return <Feedback onBack={() => n('/gerente')} /> }
 function PaystubsPage() { const n = useNavigate(); return <Paystubs onBack={() => n('/gerente')} /> }
 function AdminFinancePage() { const n = useNavigate(); const { storeId } = useAuth(); return <AdminFinance key={storeId} onBack={() => n('/gerente')} /> }
+function CreditCardPage() { const n = useNavigate(); const { storeId } = useAuth(); return <AdminFinance key={`cc_${storeId}`} initialTab="cartao" onBack={() => n('/gerente')} /> }
 
 function AppRoutes() {
   const { currentUser, isManager, loading, firebaseUser, storeId } = useAuth()
@@ -139,6 +140,7 @@ function AppRoutes() {
         <Route path="/gerente/padaria" element={isManager ? <BakeryPage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/compras" element={isManager ? <ShoppingListsPage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/administracao" element={isManager ? <AdminFinancePage /> : <Navigate to="/funcionario" />} />
+        <Route path="/gerente/cartao-credito" element={isManager ? <CreditCardPage /> : <Navigate to="/funcionario" />} />
         <Route path="/funcionario" element={!isManager ? <EmployeeDashboard /> : <Navigate to="/gerente" />} />
         <Route path="/funcionario/produtos" element={!isManager ? <ProductsPageFunc /> : <Navigate to="/gerente" />} />
         <Route path="/funcionario/padaria" element={!isManager ? <BakeryPageFunc /> : <Navigate to="/gerente" />} />
@@ -151,7 +153,7 @@ function AppRoutes() {
 
 export default function App() {
   useEffect(() => {
-    const CURRENT_VERSION = 'v4.8'
+    const CURRENT_VERSION = 'v4.9'
     const storedVersion = localStorage.getItem('mdl_app_version')
     if (storedVersion !== CURRENT_VERSION) {
       const clearCaches = async () => {

@@ -22,6 +22,7 @@ export default function StoreWalletBanner({
     financeMonthsAll = [],
     financeDaysAll = [],
     financePayrollAll = [],
+    financeCreditExpensesAll = [],
     saveFinanceMonth
   } = useStore()
 
@@ -69,6 +70,12 @@ export default function StoreWalletBanner({
     () => computeMonthSummary(activeMonth, financeMonthsAll, financeDaysAll, financePayrollAll),
     [activeMonth, financeMonthsAll, financeDaysAll, financePayrollAll]
   )
+
+  const openCreditInMonth = useMemo(() => {
+    return (financeCreditExpensesAll || [])
+      .filter(x => x.invoiceMonth === activeMonth && x.status !== 'paid')
+      .reduce((s, x) => s + (Number(x.amount) || 0), 0)
+  }, [activeMonth, financeCreditExpensesAll])
 
   const prevMonthKey = useMemo(() => shiftMonthISO(activeMonth, -1), [activeMonth])
   const prevSummary = useMemo(
@@ -355,6 +362,11 @@ export default function StoreWalletBanner({
             {summary.activeInflowDays > 0 && (
               <span className="text-[11px] text-slate-400">
                 {summary.activeInflowDays} {summary.activeInflowDays === 1 ? 'dia lançado' : 'dias lançados'}
+              </span>
+            )}
+            {openCreditInMonth > 0 && (
+              <span className="text-[11px] font-bold px-2.5 py-1 rounded-xl bg-violet-500/20 text-violet-200 border border-violet-400/30">
+                💳 Fatura Crédito aberta: {displayCurrency(openCreditInMonth, valuesHidden)} (Pós-fatura: {displayCurrency(summary.walletBalance - openCreditInMonth, valuesHidden)})
               </span>
             )}
           </div>

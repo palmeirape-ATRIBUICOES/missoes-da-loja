@@ -5,6 +5,7 @@ import { useStore } from '../../hooks/useStore'
 import { formatCurrency } from '../../utils/constants'
 import StoreWalletBanner from '../../components/StoreWalletBanner'
 import FinanceCharts from '../../components/FinanceCharts'
+import CreditCardManager from '../../components/CreditCardManager'
 import {
   INFLOW_METHODS,
   OUTFLOW_CATEGORIES,
@@ -23,7 +24,7 @@ import {
   shiftMonthISO
 } from '../../utils/financeUtils'
 
-export default function AdminFinance({ onBack }) {
+export default function AdminFinance({ onBack, initialTab = 'diario' }) {
   const { store, storeId, isManager, logout } = useAuth()
   const {
     employees = [],
@@ -41,7 +42,7 @@ export default function AdminFinance({ onBack }) {
   } = useStore()
 
   // Main workspace navigation
-  const [activeTab, setActiveTab] = useState('diario') // 'diario' | 'funcionarios' | 'extrato' | 'relatorios'
+  const [activeTab, setActiveTab] = useState(initialTab) // 'diario' | 'cartao' | 'funcionarios' | 'extrato' | 'relatorios'
   const [selectedMonth, setSelectedMonth] = useState(localMonthISO())
   const [selectedDate, setSelectedDate] = useState(localDateISO())
 
@@ -764,6 +765,7 @@ export default function AdminFinance({ onBack }) {
 
   const navItems = [
     { key: 'diario', icon: '📝', label: 'Lançar Dia', sub: 'Entradas & Saídas' },
+    { key: 'cartao', icon: '💳', label: 'Cartão de Crédito', sub: 'Gastos & Fatura Mês' },
     { key: 'funcionarios', icon: '👷', label: 'Funcionários', sub: 'Salários & Vales' },
     { key: 'extrato', icon: '📒', label: 'Extrato & Caixa', sub: 'Livro Diário' },
     { key: 'relatorios', icon: '📊', label: 'Relatórios & Gráficos', sub: 'Métricas & PDF' }
@@ -852,8 +854,8 @@ export default function AdminFinance({ onBack }) {
           onSelectMonth={handleMonthChange}
         />
 
-        {/* Workspace Navigation Tabs (Mobile Scrollable + Desktop 4-Col Grid) */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+        {/* Workspace Navigation Tabs (Mobile Grid + Desktop 5-Col Grid) */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 sm:gap-3">
           {navItems.map(item => {
             const active = activeTab === item.key
             return (
@@ -1357,6 +1359,17 @@ export default function AdminFinance({ onBack }) {
               </div>
             </div>
           </div>
+        )}
+
+        {/* =========================================================
+            TAB: CARTÃO DE CRÉDITO (GASTOS & FECHAMENTO MENSAL)
+           ========================================================= */}
+        {activeTab === 'cartao' && (
+          <CreditCardManager
+            selectedMonth={selectedMonth}
+            onSelectMonth={handleMonthChange}
+            walletBalance={monthSummary.walletBalance}
+          />
         )}
 
         {/* =========================================================
