@@ -88,7 +88,12 @@ export function normalizeBrPhoneVariants(rawPhone) {
 }
 
 export function resolveAuthorizedSender(senderPhone, authorizedEnv = '', defaultStoreEnv = 'loja_principal') {
-  const rawEntries = String(authorizedEnv || '')
+  const trimmedEnv = String(authorizedEnv || '').trim()
+  if (trimmedEnv === '*') {
+    return { allowed: true, defaultStoreId: STORE_INFO[defaultStoreEnv] ? defaultStoreEnv : 'loja_principal' }
+  }
+
+  const rawEntries = trimmedEnv
     .split(/[,;\n]+/)
     .map(s => s.trim())
     .filter(Boolean)
@@ -688,6 +693,7 @@ export default async function handler(req, res) {
   }
 
   const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || 'mana_whatsapp_2026'
+  const webhookUrlSecret = process.env.WEBHOOK_URL_SECRET || ''
   const whatsappToken = process.env.WHATSAPP_TOKEN || ''
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || ''
   const geminiApiKey = process.env.GEMINI_API_KEY || ''
@@ -696,19 +702,26 @@ export default async function handler(req, res) {
 
   // 1) Diagnóstico seguro de saúde da integração (?health=1) — não expõe nenhuma chave secreta!
   if (req.method === 'GET' && req.query?.health === '1') {
-    const authCount = String(authorizedPhones).split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).length
+    const isWildcard = String(authorizedPhones).trim() === '*'
+    const authCount = isWildcard ? 'meta_verified' : String(authorizedPhones).split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).length
     return res.status(200).json({
       ok: true,
       service: 'missoes-whatsapp-cloud-webhook',
       checks: {
         hasGeminiKey: Boolean(geminiApiKey),
         hasWhatsappToken: Boolean(whatsappToken),
-        hasPhoneNumberId: Boolean(phoneNumberId),
+        hasPhoneNumberId: Boolean(phoneNumberId) || 'auto_from_webhook',
         hasVerifyToken: Boolean(verifyToken),
+        hasWebhookSecret: Boolean(webhookUrlSecret),
         authorizedPhonesCount: authCount,
         defaultStoreId: defaultStoreEnv
       }
     })
+  }
+
+  // Se WEBHOOK_URL_SECRET estiver configurado, exige ?secret=... tanto no GET da Meta quanto no POST
+  if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
+    return res.status(403).json({ error: 'Assinatura de URL do webhook inválida.' })
   }
 
   // 2) Validação Oficial do Webhook da Meta (GET hub.mode=subscribe)

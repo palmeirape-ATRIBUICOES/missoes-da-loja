@@ -103,7 +103,7 @@ export default function WhatsAppAssistantPanel() {
 
   // Diagnóstico do servidor Webhook na Vercel
   const [webhookUrl, setWebhookUrl] = useState(() => {
-    try { return localStorage.getItem('mdl_wa_webhook_url') || 'https://missoes-deploy.vercel.app/api/whatsapp' } catch { return 'https://missoes-deploy.vercel.app/api/whatsapp' }
+    try { return localStorage.getItem('mdl_wa_webhook_url') || 'https://missoes-da-loja.vercel.app/api/whatsapp' } catch { return 'https://missoes-da-loja.vercel.app/api/whatsapp' }
   })
   const [testingHealth, setTestingHealth] = useState(false)
   const [healthResult, setHealthResult] = useState(null)
