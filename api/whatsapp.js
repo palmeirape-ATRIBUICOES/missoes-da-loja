@@ -360,7 +360,7 @@ Regras cruciais de distinção:
     userParts.push({ text: `Mensagem do usuário: "${textInput}"` })
   }
 
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash']
+  const models = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.5-flash', 'gemini-2.5-flash']
   let lastErr = null
 
   for (const model of models) {
