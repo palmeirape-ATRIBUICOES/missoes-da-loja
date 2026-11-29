@@ -21,6 +21,7 @@ export default function ManagerDashboard() {
   const tabs = [
     { key: 'administracao', icon: '🏛️', label: 'Administração & Caixa', color: 'from-slate-800 to-indigo-900', action: () => navigate('/gerente/administracao') },
     { key: 'cartao-credito', icon: '💳', label: 'Cartão de Crédito', color: 'from-violet-600 to-purple-800', badge: openCreditCount, action: () => navigate('/gerente/cartao-credito') },
+    { key: 'whatsapp-ia', icon: '📲', label: 'WhatsApp & Voz IA', color: 'from-emerald-600 to-green-700', action: () => navigate('/gerente/whatsapp-ia') },
     { key: 'pdv', icon: '🖥️', label: 'Abrir PDV', color: 'from-emerald-500 to-emerald-600', action: () => navigate('/pdv') },
     { key: 'compras', icon: '🛒', label: 'Lista de Compras', color: 'from-emerald-600 to-teal-700', badge: (shoppingListsAll || []).filter(l => l.status !== 'completed').length, action: () => navigate('/gerente/compras') },
     { key: 'pedidos-clientes', icon: '🛍️', label: 'Pedidos Clientes', color: 'from-fuchsia-600 to-pink-700', badge: (customerOrdersAll || []).filter(o => o.status === 'pending' || o.status === 'preparing').length, action: () => navigate('/gerente/pedidos-clientes') },

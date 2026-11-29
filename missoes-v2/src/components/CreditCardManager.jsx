@@ -20,7 +20,8 @@ import {
 export default function CreditCardManager({
   selectedMonth,
   onSelectMonth,
-  walletBalance = 0
+  walletBalance = 0,
+  onOpenWhatsApp
 }) {
   const { store, storeId } = useAuth()
   const {
@@ -476,6 +477,25 @@ export default function CreditCardManager({
 
   return (
     <div className="space-y-5 animate-fade-in">
+      {/* Atalho para Associar e Lançar pelo WhatsApp / Comando de Voz */}
+      {onOpenWhatsApp && (
+        <div className="rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-700 text-white px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm">
+            <span className="text-xl">📲</span>
+            <span>
+              <strong>Associado ao WhatsApp & Voz IA:</strong> envie um áudio no WhatsApp (ou fale por voz) para lançar compras no cartão e receitas automaticamente!
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenWhatsApp}
+            className="px-3.5 py-1.5 rounded-xl bg-white text-emerald-800 text-xs font-extrabold shadow hover:bg-emerald-50 transition cursor-pointer shrink-0 self-start sm:self-center"
+          >
+            🎙️ Abrir WhatsApp & Voz IA
+          </button>
+        </div>
+      )}
+
       {/* Executive KPI Summary Banner for Credit Card Invoice */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="card p-4 bg-white border-l-4 border-l-violet-600">

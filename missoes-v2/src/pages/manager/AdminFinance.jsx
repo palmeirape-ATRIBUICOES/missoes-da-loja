@@ -6,6 +6,7 @@ import { formatCurrency } from '../../utils/constants'
 import StoreWalletBanner from '../../components/StoreWalletBanner'
 import FinanceCharts from '../../components/FinanceCharts'
 import CreditCardManager from '../../components/CreditCardManager'
+import WhatsAppAssistantPanel from '../../components/WhatsAppAssistantPanel'
 import {
   INFLOW_METHODS,
   OUTFLOW_CATEGORIES,
@@ -766,6 +767,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
   const navItems = [
     { key: 'diario', icon: '📝', label: 'Lançar Dia', sub: 'Entradas & Saídas' },
     { key: 'cartao', icon: '💳', label: 'Cartão de Crédito', sub: 'Gastos & Fatura Mês' },
+    { key: 'whatsapp', icon: '📲', label: 'WhatsApp & Voz', sub: 'Áudios & Receitas IA' },
     { key: 'funcionarios', icon: '👷', label: 'Funcionários', sub: 'Salários & Vales' },
     { key: 'extrato', icon: '📒', label: 'Extrato & Caixa', sub: 'Livro Diário' },
     { key: 'relatorios', icon: '📊', label: 'Relatórios & Gráficos', sub: 'Métricas & PDF' }
@@ -854,8 +856,8 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
           onSelectMonth={handleMonthChange}
         />
 
-        {/* Workspace Navigation Tabs (Mobile Grid + Desktop 5-Col Grid) */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 sm:gap-3">
+        {/* Workspace Navigation Tabs (Mobile Grid + Desktop 6-Col Grid) */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3">
           {navItems.map(item => {
             const active = activeTab === item.key
             return (
@@ -1369,7 +1371,15 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
             selectedMonth={selectedMonth}
             onSelectMonth={handleMonthChange}
             walletBalance={monthSummary.walletBalance}
+            onOpenWhatsApp={() => setActiveTab('whatsapp')}
           />
+        )}
+
+        {/* =========================================================
+            TAB: WHATSAPP OFICIAL & LANÇAMENTOS POR VOZ IA
+           ========================================================= */}
+        {activeTab === 'whatsapp' && (
+          <WhatsAppAssistantPanel />
         )}
 
         {/* =========================================================

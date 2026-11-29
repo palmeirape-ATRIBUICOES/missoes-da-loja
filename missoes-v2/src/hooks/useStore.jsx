@@ -47,6 +47,7 @@ export function StoreProvider({ children }) {
   const [rawFinancePayrollAll, setFinancePayrollAll] = useState([])
   const [financeCreditCardsAll, setFinanceCreditCardsAll] = useState([])
   const [financeCreditExpensesAll, setFinanceCreditExpensesAll] = useState([])
+  const [whatsappLogsAll, setWhatsappLogsAll] = useState([])
   const [otherStoreRegistry, setOtherStoreRegistry] = useState({ names: [], cpfs: [] })
   const [loading, setLoading] = useState(true)
   // Refs
@@ -364,12 +365,23 @@ export function StoreProvider({ children }) {
         docs.sort((a, b) => String(b.purchaseDate || '').localeCompare(String(a.purchaseDate || '')) || ((b.updatedAtMs || 0) - (a.updatedAtMs || 0)))
         setFinanceCreditExpensesAll(docs)
       }, (err) => console.warn('finance_credit_expenses snapshot error:', err)))
+
+      const waLogsQ = query(colRef('state/whatsapp_logs/items'))
+      unsubs.push(onSnapshot(waLogsQ, (qs) => {
+        if (cancelled) return
+        const docs = qs.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(d => !d.storeId || d.storeId === storeId)
+        docs.sort((a, b) => ((b.updatedAtMs || 0) - (a.updatedAtMs || 0)))
+        setWhatsappLogsAll(docs)
+      }, (err) => console.warn('whatsapp_logs snapshot error:', err)))
     } else {
       setFinanceMonthsAll([])
       setFinanceDaysAll([])
       setFinancePayrollAll([])
       setFinanceCreditCardsAll([])
       setFinanceCreditExpensesAll([])
+      setWhatsappLogsAll([])
     }
 
     setLoading(false)
@@ -969,6 +981,56 @@ export function StoreProvider({ children }) {
     return { count: targetItems.length, total: totalToPay }
   }
 
+  async function saveWhatsappLog(logData) {
+    if (!storeId) return null
+    const logId = logData.id || ('walog_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6))
+    const ref = doc(db, 'stores', storeId, 'state/whatsapp_logs/items', logId)
+    const clean = JSON.parse(JSON.stringify({
+      id: logId,
+      storeId,
+      sender: logData.sender || currentUser || 'App Voz',
+      transcription: String(logData.transcription || ''),
+      summaryLines: Array.isArray(logData.summaryLines) ? logData.summaryLines : [],
+      undoRecords: Array.isArray(logData.undoRecords) ? logData.undoRecords : [],
+      undone: Boolean(logData.undone),
+      createdAtHuman: logData.createdAtHuman || nowHuman(),
+      updatedAtMs: Date.now()
+    }))
+    await setDoc(ref, { ...clean, updatedAt: serverTimestamp() }, { merge: true })
+    return logId
+  }
+
+  async function undoWhatsappLog(logItem) {
+    if (!storeId || !logItem || logItem.undone) return
+    for (const rec of (logItem.undoRecords || [])) {
+      if (rec.type === 'credit_card' && Array.isArray(rec.itemIds)) {
+        const batch = writeBatch(db)
+        rec.itemIds.forEach(id => {
+          batch.delete(doc(db, 'stores', rec.storeId || storeId, 'state/finance_credit_expenses/items', id))
+        })
+        await batch.commit()
+      } else if (rec.type === 'finance_day' && rec.date) {
+        if (!rec.prevSnapshot?.existed) {
+          await deleteFinanceDay(rec.date)
+        } else {
+          await saveFinanceDay({
+            date: rec.date,
+            inflows: rec.prevSnapshot.inflows,
+            extraInflows: rec.prevSnapshot.extraInflows || [],
+            outflows: rec.prevSnapshot.outflows || [],
+            notes: rec.prevSnapshot.notes || ''
+          })
+        }
+      }
+    }
+    await setDoc(doc(db, 'stores', storeId, 'state/whatsapp_logs/items', logItem.id), {
+      undone: true,
+      undoneAtHuman: nowHuman(),
+      updatedAtMs: Date.now(),
+      updatedAt: serverTimestamp()
+    }, { merge: true })
+  }
+
   async function incrementEmployeePoints(user, amount) {
     const ref = stateRef('scores')
     const snap = await getDoc(ref)
@@ -1007,6 +1069,7 @@ export function StoreProvider({ children }) {
       financePayrollAll, saveFinancePayroll, deleteFinancePayroll,
       financeCreditCardsAll, saveCreditCardConfig, deleteCreditCardConfig,
       financeCreditExpensesAll, saveCreditCardExpense, deleteCreditCardExpense, settleCreditCardInvoice,
+      whatsappLogsAll, saveWhatsappLog, undoWhatsappLog,
       isForbiddenCrossStoreEmployee,
       cfgRef, stateRef, colRef
     }}>
