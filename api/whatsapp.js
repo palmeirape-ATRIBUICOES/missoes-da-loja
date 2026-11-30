@@ -365,25 +365,32 @@ Regras cruciais de distinção:
     userParts.push({ text: `Mensagem do usuário: "${textInput}"` })
   }
 
-  const models = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.5-flash', 'gemini-2.5-flash']
+  const models = ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest']
   let lastErr = null
 
   for (const model of models) {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts: userParts }],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json'
-          }
-        })
-      }
-    )
+    let res
+    try {
+      res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(7000),
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ role: 'user', parts: userParts }],
+            generationConfig: {
+              temperature: 0.1,
+              responseMimeType: 'application/json'
+            }
+          })
+        }
+      )
+    } catch (timeoutOrNetErr) {
+      lastErr = `Gemini (${model}) timeout/rede: ${timeoutOrNetErr.message}`
+      continue
+    }
 
     if (!res.ok) {
       lastErr = `Gemini (${model}) HTTP ${res.status}: ${await res.text()}`
@@ -777,31 +784,42 @@ export default async function handler(req, res) {
 
       const idToken = await getFirebaseAnonToken()
 
-      // Proteção contra duplicidade (retries do webhook da Meta)
-      if (msgId) {
-        const safeMsgId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 90)
-        const dedupPath = `stores/${authCheck.defaultStoreId}/meta/wa_dedup_${safeMsgId}`
+      // Proteção inteligente contra duplicidade (só bloqueia se já concluído ou em processamento recente < 25s)
+      const safeMsgId = msgId ? msgId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 90) : ''
+      const dedupPath = safeMsgId ? `stores/${authCheck.defaultStoreId}/meta/wa_dedup_${safeMsgId}` : ''
+      if (dedupPath) {
         const already = await fsGetDoc(dedupPath, idToken)
-        if (already) {
+        if (already && (already.status === 'done' || (already.status === 'processing' && (Date.now() - Number(already.processedAtMs || 0)) < 25000))) {
           return res.status(200).json({ status: 'duplicate_ignored' })
         }
-        await fsSetDoc(dedupPath, { processedAtMs: Date.now(), sender: senderPhone }, idToken)
+        await fsSetDoc(dedupPath, { status: 'processing', processedAtMs: Date.now(), sender: senderPhone }, idToken)
       }
 
-      // Extrai conteúdo (Texto ou Áudio de Voz)
+      // Extrai conteúdo (Texto ou Áudio de Voz) em paralelo com leitura dos cartões das lojas
       let textInput = ''
       let audioBase64 = ''
       let audioMimeType = ''
+      const configuredCardsByStore = {}
+
+      const cardsPromise = Promise.all(
+        Object.keys(STORE_INFO).map(async (sid) => {
+          configuredCardsByStore[sid] = await fsListCollection(`stores/${sid}/state/finance_credit_cards/items`, idToken, 50)
+        })
+      )
 
       if (msg.type === 'text') {
         textInput = String(msg.text?.body || '').trim()
+        await cardsPromise
       } else if (msg.type === 'audio' || msg.type === 'voice') {
         const mediaId = msg.audio?.id || msg.voice?.id
         if (!mediaId) {
           await sendWhatsAppReply(senderPhone, '⚠️ Não consegui identificar o arquivo de áudio enviado.', metaPhoneId, whatsappToken)
           return res.status(200).json({ status: 'empty_audio' })
         }
-        const downloaded = await downloadWhatsAppAudio(mediaId, whatsappToken)
+        const [downloaded] = await Promise.all([
+          downloadWhatsAppAudio(mediaId, whatsappToken),
+          cardsPromise
+        ])
         audioBase64 = downloaded.base64
         audioMimeType = downloaded.mimeType
       } else {
@@ -813,14 +831,6 @@ export default async function handler(req, res) {
         )
         return res.status(200).json({ status: 'unsupported_message_type' })
       }
-
-      // Carrega cartões cadastrados de cada loja para ajudar a IA com nomes e dias de fechamento
-      const configuredCardsByStore = {}
-      await Promise.all(
-        Object.keys(STORE_INFO).map(async (sid) => {
-          configuredCardsByStore[sid] = await fsListCollection(`stores/${sid}/state/finance_credit_cards/items`, idToken, 50)
-        })
-      )
 
       const parsed = await interpretWithGemini({
         textInput,
@@ -893,6 +903,10 @@ export default async function handler(req, res) {
         idToken,
         configuredCardsByStore
       )
+
+      if (dedupPath) {
+        await fsSetDoc(dedupPath, { status: 'done', processedAtMs: Date.now(), sender: senderPhone }, idToken)
+      }
 
       const replyLines = [
         '✅ *Lançamento Registrado no Sistema!*',
