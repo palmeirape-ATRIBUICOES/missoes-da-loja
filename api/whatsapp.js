@@ -292,11 +292,78 @@ async function downloadWhatsAppMedia(mediaId, whatsappToken, defaultMime = 'audi
   return { base64, mimeType: rawMime || defaultMime }
 }
 
-async function sendWhatsAppReply(toPhone, textBody, phoneNumberId, whatsappToken) {
-  if (!phoneNumberId || !whatsappToken || !toPhone) {
+async function downloadDirectMediaUrl(directUrl, defaultMime = 'audio/ogg') {
+  const binRes = await fetch(directUrl, { signal: AbortSignal.timeout(8000) })
+  if (!binRes.ok) {
+    throw new Error(`Erro ao baixar mídia direta (${binRes.status})`)
+  }
+  const arrayBuf = await binRes.arrayBuffer()
+  const base64 = Buffer.from(arrayBuf).toString('base64')
+  const headerMime = String(binRes.headers.get('content-type') || defaultMime).split(';')[0].trim()
+  return { base64, mimeType: headerMime || defaultMime }
+}
+
+async function sendWhatsAppReply(toPhoneOrChatId, textBody, phoneNumberId, whatsappToken) {
+  const greenId = process.env.GREEN_ID_INSTANCE || ''
+  const greenToken = process.env.GREEN_API_TOKEN || ''
+  const greenApiUrl = (process.env.GREEN_API_URL || (greenId ? `https://${String(greenId).slice(0, 4)}.api.green-api.com` : 'https://api.green-api.com')).replace(/\/+$/, '')
+
+  // 1) Envio prioritário via WhatsApp QR Code (Green-API) se configurado — zero bloqueio 130497!
+  if (greenId && greenToken && toPhoneOrChatId) {
+    const rawStr = String(toPhoneOrChatId).trim()
+    const cleanDigits = rawStr.replace(/@.*$/, '').replace(/\D/g, '')
+    const chatId = rawStr.includes('@') ? rawStr : `${cleanDigits.startsWith('55') ? cleanDigits : '55' + cleanDigits}@c.us`
+
+    try {
+      const gRes = await fetch(`${greenApiUrl}/waInstance${greenId}/sendMessage/${greenToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chatId,
+          message: `\u200B${String(textBody || '').slice(0, 4000)}`
+        })
+      })
+      const gTxt = await gRes.text()
+      if (gRes.ok) {
+        return { ok: true, provider: 'green_qr', status: gRes.status, to: chatId, response: gTxt.slice(0, 300) }
+      }
+      console.warn(`Green-API sendMessage (${chatId}) HTTP ${gRes.status}:`, gTxt)
+      return { ok: false, provider: 'green_qr', status: gRes.status, error: gTxt.slice(0, 300) }
+    } catch (err) {
+      return { ok: false, provider: 'green_qr', status: 0, error: err.message }
+    }
+  }
+
+  // 2) Envio via Z-API QR Code se configurado
+  const zapiId = process.env.ZAPI_INSTANCE_ID || ''
+  const zapiToken = process.env.ZAPI_TOKEN || ''
+  const zapiClientToken = process.env.ZAPI_CLIENT_TOKEN || ''
+  if (zapiId && zapiToken && toPhoneOrChatId) {
+    const cleanDigits = String(toPhoneOrChatId).replace(/@.*$/, '').replace(/\D/g, '')
+    try {
+      const zRes = await fetch(`https://api.z-api.io/instances/${zapiId}/token/${zapiToken}/send-text`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(zapiClientToken ? { 'Client-Token': zapiClientToken } : {})
+        },
+        body: JSON.stringify({
+          phone: cleanDigits,
+          message: `\u200B${String(textBody || '').slice(0, 4000)}`
+        })
+      })
+      const zTxt = await zRes.text()
+      return { ok: zRes.ok, provider: 'zapi_qr', status: zRes.status, to: cleanDigits, response: zTxt.slice(0, 300) }
+    } catch (err) {
+      return { ok: false, provider: 'zapi_qr', status: 0, error: err.message }
+    }
+  }
+
+  // 3) Fallback Meta Cloud API
+  if (!phoneNumberId || !whatsappToken || !toPhoneOrChatId) {
     return { ok: false, reason: 'missing_params' }
   }
-  const cleanDigits = String(toPhone).replace(/\D/g, '')
+  const cleanDigits = String(toPhoneOrChatId).replace(/@.*$/, '').replace(/\D/g, '')
   const candidates = [cleanDigits]
   if (cleanDigits.startsWith('55') && cleanDigits.length === 12) {
     candidates.push(cleanDigits.slice(0, 4) + '9' + cleanDigits.slice(4))
@@ -324,7 +391,7 @@ async function sendWhatsAppReply(toPhone, textBody, phoneNumberId, whatsappToken
       lastStatus = res.status
       lastText = await res.text()
       if (res.ok) {
-        return { ok: true, status: res.status, to: dest, response: lastText.slice(0, 300) }
+        return { ok: true, provider: 'meta', status: res.status, to: dest, response: lastText.slice(0, 300) }
       }
       console.warn(`Meta sendWhatsAppReply (${dest}) HTTP ${res.status}:`, lastText)
     } catch (err) {
@@ -332,7 +399,7 @@ async function sendWhatsAppReply(toPhone, textBody, phoneNumberId, whatsappToken
       console.error('Falha de rede sendWhatsAppReply:', err)
     }
   }
-  return { ok: false, status: lastStatus, error: lastText.slice(0, 400) }
+  return { ok: false, provider: 'meta', status: lastStatus, error: lastText.slice(0, 400) }
 }
 
 // ---------- Chamada Resiliente ao Gemini (imune a partes thought:true) ----------
@@ -1052,7 +1119,8 @@ async function buildStoreSummaryReply(storeId, idToken) {
 
 // ---------- 7) Cron Diário Matinal (08:00 BRT) para Alertar Boletos Vencendo Hoje ----------
 async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedPhones }) {
-  if (!phoneNumberId || !whatsappToken) return { sent: 0, reason: 'missing_whatsapp_creds' }
+  const hasQr = Boolean((process.env.GREEN_ID_INSTANCE && process.env.GREEN_API_TOKEN) || (process.env.ZAPI_INSTANCE_ID && process.env.ZAPI_TOKEN))
+  if (!hasQr && (!phoneNumberId || !whatsappToken)) return { sent: 0, reason: 'missing_whatsapp_creds' }
   const { dateISO, monthISO, dayNum } = getBrazilNowParts()
   const tomorrowISO = shiftDateISO(dateISO, 1)
   const idToken = await getFirebaseAnonToken()
@@ -1145,12 +1213,16 @@ export default async function handler(req, res) {
   if (req.method === 'GET' && req.query?.health === '1') {
     const isWildcard = String(authorizedPhones).trim() === '*'
     const authCount = isWildcard ? 'meta_verified' : String(authorizedPhones).split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).length
+    const hasGreenQr = Boolean(process.env.GREEN_ID_INSTANCE && process.env.GREEN_API_TOKEN)
+    const hasZapiQr = Boolean(process.env.ZAPI_INSTANCE_ID && process.env.ZAPI_TOKEN)
     return res.status(200).json({
       ok: true,
-      version: 'v5.2-advisor',
+      version: 'v5.3-qrcode',
       service: 'missoes-whatsapp-cloud-webhook',
       checks: {
         hasGeminiKey: Boolean(geminiApiKey),
+        hasGreenQr,
+        hasZapiQr,
         hasWhatsappToken: Boolean(whatsappToken),
         hasPhoneNumberId: Boolean(phoneNumberId) || 'auto_from_webhook',
         hasVerifyToken: Boolean(verifyToken),
@@ -1176,45 +1248,147 @@ export default async function handler(req, res) {
     return res.status(403).json({ error: 'Verify token inválido ou requisição não reconhecida.' })
   }
 
-  // 3) Recebimento de Mensagens, Áudios e Fotos da Meta Cloud API (POST)
+  // 3) Recebimento Unificado: Green-API QR Code | Z-API QR Code | Meta Cloud API (POST)
   if (req.method === 'POST') {
     try {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
-      const entry = body?.entry?.[0]
-      if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret && String(entry?.id || '') !== expectedWabaId) {
-        return res.status(403).json({ error: 'Origem de webhook não autorizada.' })
-      }
 
-      const change = entry?.changes?.[0]?.value
-      const msg = change?.messages?.[0]
-      const statusEv = change?.statuses?.[0]
-      const metaPhoneId = change?.metadata?.phone_number_id || phoneNumberId
+      // Normaliza evento de entrada independente do provedor (QR Code ou Meta)
+      let senderPhone = ''
+      let replyTarget = ''
+      let msgId = ''
+      let msgType = ''
+      let directText = ''
+      let directMediaUrl = ''
+      let directMediaMime = ''
+      let metaMediaId = ''
+      let metaPhoneId = phoneNumberId
 
-      if (!msg) {
-        if (statusEv && statusEv.status === 'failed') {
-          try {
-            const tok = await getFirebaseAnonToken()
-            await fsSetDoc(`stores/${defaultStoreEnv}/meta/wa_last_failed_status`, {
-              recipient: statusEv.recipient_id || '',
-              status: statusEv.status,
-              errors: JSON.stringify(statusEv.errors || []),
-              atMs: Date.now()
-            }, tok)
-          } catch {}
+      // A) Formato Green-API (QR Code Gratuito)
+      if (body?.typeWebhook) {
+        const isIncoming = body.typeWebhook === 'incomingMessageReceived'
+        // Também permite "conversa consigo mesmo" (chatId === wid), ignorando respostas do próprio bot (\u200B)
+        const isSelfChat = body.typeWebhook === 'outgoingMessageReceived' &&
+          body?.senderData?.chatId &&
+          body?.senderData?.chatId === body?.instanceData?.wid
+
+        if (!isIncoming && !isSelfChat) {
+          return res.status(200).json({ status: 'ignored_green_event', type: body.typeWebhook })
         }
-        return res.status(200).json({ status: 'ignored_non_message_event' })
-      }
+        if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
+          return res.status(403).json({ error: 'Secret inválido.' })
+        }
+        const chatStr = String(body?.senderData?.chatId || '')
+        if (chatStr.endsWith('@g.us')) {
+          return res.status(200).json({ status: 'ignored_group_chat' })
+        }
 
-      const senderPhone = String(msg.from || '').replace(/\D/g, '')
-      const msgId = String(msg.id || '')
+        senderPhone = String(body?.senderData?.sender || chatStr).replace(/@.*$/, '').replace(/\D/g, '')
+        replyTarget = chatStr || senderPhone
+        msgId = String(body?.idMessage || '')
+        const mData = body?.messageData || {}
+        const tMsg = mData.typeMessage || ''
+
+        if (tMsg === 'textMessage' || tMsg === 'extendedTextMessage' || tMsg === 'quotedMessage') {
+          msgType = 'text'
+          directText = String(mData?.textMessageData?.textMessage || mData?.extendedTextMessageData?.text || '').trim()
+          // Ignora mensagens enviadas pelo próprio robô (marcadas com zero-width space \u200B)
+          if (directText.startsWith('\u200B')) {
+            return res.status(200).json({ status: 'ignored_bot_echo' })
+          }
+        } else if (tMsg === 'audioMessage' || tMsg === 'voiceMessage') {
+          msgType = 'audio'
+          directMediaUrl = mData?.fileMessageData?.downloadUrl || ''
+          directMediaMime = String(mData?.fileMessageData?.mimeType || 'audio/ogg').split(';')[0].trim()
+        } else if (tMsg === 'imageMessage') {
+          msgType = 'image'
+          directMediaUrl = mData?.fileMessageData?.downloadUrl || ''
+          directMediaMime = String(mData?.fileMessageData?.mimeType || 'image/jpeg').split(';')[0].trim()
+          directText = String(mData?.fileMessageData?.caption || '').trim()
+        } else {
+          msgType = 'unsupported'
+        }
+      }
+      // B) Formato Z-API (QR Code)
+      else if (body?.instanceId && body?.phone) {
+        if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
+          return res.status(403).json({ error: 'Secret inválido.' })
+        }
+        if (body.isGroup) return res.status(200).json({ status: 'ignored_group' })
+        const rawTxt = String(body?.text?.message || '')
+        if (rawTxt.startsWith('\u200B') || (body.fromMe && body.phone !== body.connectedPhone)) {
+          return res.status(200).json({ status: 'ignored_zapi_self_or_echo' })
+        }
+        senderPhone = String(body.phone).replace(/\D/g, '')
+        replyTarget = senderPhone
+        msgId = String(body.messageId || '')
+        if (body.text?.message) {
+          msgType = 'text'
+          directText = rawTxt.trim()
+        } else if (body.audio?.audioUrl) {
+          msgType = 'audio'
+          directMediaUrl = body.audio.audioUrl
+          directMediaMime = String(body.audio.mimeType || 'audio/ogg').split(';')[0].trim()
+        } else if (body.image?.imageUrl) {
+          msgType = 'image'
+          directMediaUrl = body.image.imageUrl
+          directMediaMime = String(body.image.mimeType || 'image/jpeg').split(';')[0].trim()
+          directText = String(body.image.caption || '').trim()
+        } else {
+          msgType = 'unsupported'
+        }
+      }
+      // C) Formato Meta Cloud API Oficial
+      else {
+        const entry = body?.entry?.[0]
+        if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret && String(entry?.id || '') !== expectedWabaId) {
+          return res.status(403).json({ error: 'Origem de webhook não autorizada.' })
+        }
+        const change = entry?.changes?.[0]?.value
+        const msg = change?.messages?.[0]
+        const statusEv = change?.statuses?.[0]
+        metaPhoneId = change?.metadata?.phone_number_id || phoneNumberId
+
+        if (!msg) {
+          if (statusEv && statusEv.status === 'failed') {
+            try {
+              const tok = await getFirebaseAnonToken()
+              await fsSetDoc(`stores/${defaultStoreEnv}/meta/wa_last_failed_status`, {
+                recipient: statusEv.recipient_id || '',
+                status: statusEv.status,
+                errors: JSON.stringify(statusEv.errors || []),
+                atMs: Date.now()
+              }, tok)
+            } catch {}
+          }
+          return res.status(200).json({ status: 'ignored_non_message_event' })
+        }
+
+        senderPhone = String(msg.from || '').replace(/\D/g, '')
+        replyTarget = senderPhone
+        msgId = String(msg.id || '')
+        if (msg.type === 'text') {
+          msgType = 'text'
+          directText = String(msg.text?.body || '').trim()
+        } else if (msg.type === 'audio' || msg.type === 'voice') {
+          msgType = 'audio'
+          metaMediaId = msg.audio?.id || msg.voice?.id || ''
+        } else if (msg.type === 'image') {
+          msgType = 'image'
+          metaMediaId = msg.image?.id || ''
+          directText = String(msg.image?.caption || '').trim()
+        } else {
+          msgType = 'unsupported'
+        }
+      }
 
       const authCheck = resolveAuthorizedSender(senderPhone, authorizedPhones, defaultStoreEnv)
       if (!authCheck.allowed) {
         return res.status(200).json({ status: 'unauthorized_sender' })
       }
 
-      if (!geminiApiKey || !whatsappToken) {
-        await sendWhatsAppReply(senderPhone, '⚠️ Servidor conectado, mas faltam chaves na Vercel.', metaPhoneId, whatsappToken)
+      if (!geminiApiKey) {
+        await sendWhatsAppReply(replyTarget, '⚠️ Chave GEMINI_API_KEY ausente na Vercel.', metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'missing_env_keys' })
       }
 
@@ -1230,7 +1404,7 @@ export default async function handler(req, res) {
         await fsSetDoc(dedupPath, { status: 'processing', processedAtMs: Date.now(), sender: senderPhone }, idToken)
       }
 
-      let textInput = ''
+      let textInput = directText
       let mediaBase64 = ''
       let mediaMimeType = ''
       let mediaKind = ''
@@ -1242,31 +1416,31 @@ export default async function handler(req, res) {
         })
       )
 
-      if (msg.type === 'text') {
-        textInput = String(msg.text?.body || '').trim()
+      if (msgType === 'text') {
         await cardsPromise
-      } else if (msg.type === 'audio' || msg.type === 'voice') {
-        const mediaId = msg.audio?.id || msg.voice?.id
-        if (!mediaId) {
-          await sendWhatsAppReply(senderPhone, '⚠️ Não consegui ler o áudio enviado.', metaPhoneId, whatsappToken)
+      } else if (msgType === 'audio') {
+        if (!directMediaUrl && !metaMediaId) {
+          await sendWhatsAppReply(replyTarget, '⚠️ Não consegui ler o áudio enviado.', metaPhoneId, whatsappToken)
           return res.status(200).json({ status: 'empty_audio' })
         }
         const [downloaded] = await Promise.all([
-          downloadWhatsAppMedia(mediaId, whatsappToken, 'audio/ogg'),
+          directMediaUrl
+            ? downloadDirectMediaUrl(directMediaUrl, directMediaMime || 'audio/ogg')
+            : downloadWhatsAppMedia(metaMediaId, whatsappToken, 'audio/ogg'),
           cardsPromise
         ])
         mediaBase64 = downloaded.base64
         mediaMimeType = downloaded.mimeType
         mediaKind = 'audio'
-      } else if (msg.type === 'image') {
-        const mediaId = msg.image?.id
-        textInput = String(msg.image?.caption || '').trim()
-        if (!mediaId) {
-          await sendWhatsAppReply(senderPhone, '⚠️ Não consegui baixar a foto enviada.', metaPhoneId, whatsappToken)
+      } else if (msgType === 'image') {
+        if (!directMediaUrl && !metaMediaId) {
+          await sendWhatsAppReply(replyTarget, '⚠️ Não consegui baixar a foto enviada.', metaPhoneId, whatsappToken)
           return res.status(200).json({ status: 'empty_image' })
         }
         const [downloaded] = await Promise.all([
-          downloadWhatsAppMedia(mediaId, whatsappToken, 'image/jpeg'),
+          directMediaUrl
+            ? downloadDirectMediaUrl(directMediaUrl, directMediaMime || 'image/jpeg')
+            : downloadWhatsAppMedia(metaMediaId, whatsappToken, 'image/jpeg'),
           cardsPromise
         ])
         mediaBase64 = downloaded.base64
@@ -1274,7 +1448,7 @@ export default async function handler(req, res) {
         mediaKind = 'image'
       } else {
         await sendWhatsAppReply(
-          senderPhone,
+          replyTarget,
           '🎙️📸 Envie *áudio*, *texto* ou *foto de cupom/boleto*!\nDigite *ajuda* para ver tudo o que seu Assessor faz.',
           metaPhoneId,
           whatsappToken
@@ -1300,7 +1474,7 @@ export default async function handler(req, res) {
       if (parsed?.intent === 'help') {
         await markDone()
         await sendWhatsAppReply(
-          senderPhone,
+          replyTarget,
           [
             '🤖 *Seu Assessor Financeiro — Funções Ativas*',
             '',
@@ -1333,10 +1507,10 @@ export default async function handler(req, res) {
         const undone = await undoLastSenderLaunch(senderPhone, idToken)
         await markDone()
         if (!undone) {
-          await sendWhatsAppReply(senderPhone, 'ℹ️ Nenhum lançamento recente para desfazer.', metaPhoneId, whatsappToken)
+          await sendWhatsAppReply(replyTarget, 'ℹ️ Nenhum lançamento recente para desfazer.', metaPhoneId, whatsappToken)
         } else {
           await sendWhatsAppReply(
-            senderPhone,
+            replyTarget,
             `↩️ *Desfeito com sucesso!*\n\nRemovido:\n${(undone.summaryLines || []).join('\n')}`,
             metaPhoneId,
             whatsappToken
@@ -1348,7 +1522,7 @@ export default async function handler(req, res) {
       if (parsed?.intent === 'summary') {
         const summaryMsg = await buildStoreSummaryReply(targetStore, idToken)
         await markDone()
-        await sendWhatsAppReply(senderPhone, summaryMsg, metaPhoneId, whatsappToken)
+        await sendWhatsAppReply(replyTarget, summaryMsg, metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'summary_sent' })
       }
 
@@ -1373,10 +1547,10 @@ export default async function handler(req, res) {
           updatedAtMs: Date.now()
         }, idToken)
         await markDone()
-        const waRes = await sendWhatsAppReply(senderPhone, answer, metaPhoneId, whatsappToken)
+        const waRes = await sendWhatsAppReply(replyTarget, answer, metaPhoneId, whatsappToken)
         await fsSetDoc(`stores/${targetStore}/meta/wa_last_reply`, {
           intent: 'query',
-          to: senderPhone,
+          to: replyTarget,
           ok: Boolean(waRes?.ok),
           detail: String(waRes?.response || waRes?.error || ''),
           atMs: Date.now()
@@ -1387,35 +1561,35 @@ export default async function handler(req, res) {
       if (parsed?.intent === 'set_budget') {
         const msgBudget = await handleSetBudget(parsed.budgetSpec, targetStore, idToken)
         await markDone()
-        await sendWhatsAppReply(senderPhone, msgBudget, metaPhoneId, whatsappToken)
+        await sendWhatsAppReply(replyTarget, msgBudget, metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'budget_set' })
       }
 
       if (parsed?.intent === 'add_bill') {
         const msgBill = await handleAddBill(parsed.billSpec, targetStore, senderPhone, parsed.transcription || textInput, idToken)
         await markDone()
-        await sendWhatsAppReply(senderPhone, msgBill, metaPhoneId, whatsappToken)
+        await sendWhatsAppReply(replyTarget, msgBill, metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'bill_added' })
       }
 
       if (parsed?.intent === 'list_bills') {
         const msgList = await handleListBills(targetStore, idToken)
         await markDone()
-        await sendWhatsAppReply(senderPhone, msgList, metaPhoneId, whatsappToken)
+        await sendWhatsAppReply(replyTarget, msgList, metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'bills_listed' })
       }
 
       if (parsed?.intent === 'pay_bill') {
         const msgPaid = await handlePayBillByTitle(parsed.billSpec, targetStore, senderPhone, idToken)
         await markDone()
-        await sendWhatsAppReply(senderPhone, msgPaid, metaPhoneId, whatsappToken)
+        await sendWhatsAppReply(replyTarget, msgPaid, metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'bill_paid' })
       }
 
       if (!Array.isArray(parsed?.actions) || parsed.actions.length === 0) {
         await markDone()
         await sendWhatsAppReply(
-          senderPhone,
+          replyTarget,
           `🤔 Entendi: _"${parsed?.transcription || textInput}"_\n\nNão identifiquei valores ou consulta. Digite *ajuda* para exemplos!`,
           metaPhoneId,
           whatsappToken
@@ -1443,7 +1617,7 @@ export default async function handler(req, res) {
         '💡 _Responda *desfazer* se quiser corrigir._'
       ].filter(v => v !== null)
 
-      const waLaunchRes = await sendWhatsAppReply(senderPhone, replyLines.join('\n'), metaPhoneId, whatsappToken)
+      const waLaunchRes = await sendWhatsAppReply(replyTarget, replyLines.join('\n'), metaPhoneId, whatsappToken)
       await fsSetDoc(`stores/${authCheck.defaultStoreId}/meta/wa_last_reply`, {
         intent: 'launch',
         to: senderPhone,
