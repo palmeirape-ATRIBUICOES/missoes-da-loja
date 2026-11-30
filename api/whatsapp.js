@@ -292,6 +292,53 @@ async function downloadWhatsAppMedia(mediaId, whatsappToken, defaultMime = 'audi
   return { base64, mimeType: rawMime || defaultMime }
 }
 
+async function downloadTelegramFile(fileId, telegramToken, defaultMime = 'audio/ogg') {
+  const metaRes = await fetch(`https://api.telegram.org/bot${telegramToken}/getFile?file_id=${encodeURIComponent(fileId)}`)
+  if (!metaRes.ok) throw new Error(`Erro Telegram getFile (${metaRes.status})`)
+  const metaJson = await metaRes.json()
+  const filePath = metaJson?.result?.file_path
+  if (!filePath) throw new Error('file_path ausente no Telegram')
+
+  const binRes = await fetch(`https://api.telegram.org/file/bot${telegramToken}/${filePath}`, {
+    signal: AbortSignal.timeout(8000)
+  })
+  if (!binRes.ok) throw new Error(`Erro download Telegram (${binRes.status})`)
+  const arrayBuf = await binRes.arrayBuffer()
+  const base64 = Buffer.from(arrayBuf).toString('base64')
+  const ext = filePath.split('.').pop()?.toLowerCase()
+  const inferredMime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'png' ? 'image/png' : defaultMime
+  return { base64, mimeType: inferredMime }
+}
+
+export function cleanForSiriSpeech(text) {
+  return String(text || '')
+    .replace(/━+/g, ' ')
+    .replace(/[*_~`]/g, '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/💡\s*Responda desfazer.*/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+async function sendTelegramMessage(chatId, textBody, telegramToken) {
+  if (!telegramToken || !chatId) return { ok: false, reason: 'missing_tg_params' }
+  try {
+    const cleanChatId = String(chatId).replace(/^tg:/, '').trim()
+    const res = await fetch(`https://api.telegram.org/bot${telegramToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: cleanChatId,
+        text: String(textBody || '').slice(0, 4000)
+      })
+    })
+    const txt = await res.text()
+    return { ok: res.ok, provider: 'telegram', status: res.status, to: cleanChatId, response: txt.slice(0, 300) }
+  } catch (err) {
+    return { ok: false, provider: 'telegram', status: 0, error: err.message }
+  }
+}
+
 async function downloadDirectMediaUrl(directUrl, defaultMime = 'audio/ogg') {
   const binRes = await fetch(directUrl, { signal: AbortSignal.timeout(8000) })
   if (!binRes.ok) {
@@ -304,6 +351,14 @@ async function downloadDirectMediaUrl(directUrl, defaultMime = 'audio/ogg') {
 }
 
 async function sendWhatsAppReply(toPhoneOrChatId, textBody, phoneNumberId, whatsappToken) {
+  const telegramToken = process.env.TELEGRAM_BOT_TOKEN || ''
+  if (String(toPhoneOrChatId || '').startsWith('tg:')) {
+    return sendTelegramMessage(toPhoneOrChatId, textBody, telegramToken)
+  }
+  if (String(toPhoneOrChatId || '') === 'siri:only') {
+    return { ok: true, provider: 'siri_direct' }
+  }
+
   const greenId = process.env.GREEN_ID_INSTANCE || ''
   const greenToken = process.env.GREEN_API_TOKEN || ''
   const greenApiUrl = (process.env.GREEN_API_URL || (greenId ? `https://${String(greenId).slice(0, 4)}.api.green-api.com` : 'https://api.green-api.com')).replace(/\/+$/, '')
@@ -1119,8 +1174,9 @@ async function buildStoreSummaryReply(storeId, idToken) {
 
 // ---------- 7) Cron Diário Matinal (08:00 BRT) para Alertar Boletos Vencendo Hoje ----------
 async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedPhones }) {
+  const telegramToken = process.env.TELEGRAM_BOT_TOKEN || ''
   const hasQr = Boolean((process.env.GREEN_ID_INSTANCE && process.env.GREEN_API_TOKEN) || (process.env.ZAPI_INSTANCE_ID && process.env.ZAPI_TOKEN))
-  if (!hasQr && (!phoneNumberId || !whatsappToken)) return { sent: 0, reason: 'missing_whatsapp_creds' }
+  if (!telegramToken && !hasQr && (!phoneNumberId || !whatsappToken)) return { sent: 0, reason: 'missing_creds' }
   const { dateISO, monthISO, dayNum } = getBrazilNowParts()
   const tomorrowISO = shiftDateISO(dateISO, 1)
   const idToken = await getFirebaseAnonToken()
@@ -1172,12 +1228,24 @@ async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedP
     '💡 _Abra o app ou responda "já paguei o boleto X" quando quitar._'
   ].join('\n')
 
+  let sentCount = 0
+  // Envia para todos os chats pareados no Telegram (100% nuvem, sem depender de celular!)
+  if (telegramToken) {
+    const tgAuthDoc = await fsGetDoc('stores/loja_principal/meta/telegram_auth_chats', idToken)
+    const tgChats = Array.isArray(tgAuthDoc?.chatIds) ? tgAuthDoc.chatIds : []
+    for (const cid of tgChats) {
+      await sendTelegramMessage(cid, msgText, telegramToken)
+      sentCount++
+    }
+  }
+
   for (const ph of phones) {
     const dest = ph.startsWith('55') ? ph : `55${ph}`
     await sendWhatsAppReply(dest, msgText, phoneNumberId, whatsappToken)
+    sentCount++
   }
 
-  return { sent: phones.length, alerts: alertLines.length }
+  return { sent: sentCount, alerts: alertLines.length }
 }
 
 // ---------- Handler Principal Vercel Serverless ----------
@@ -1215,12 +1283,14 @@ export default async function handler(req, res) {
     const authCount = isWildcard ? 'meta_verified' : String(authorizedPhones).split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).length
     const hasGreenQr = Boolean(process.env.GREEN_ID_INSTANCE && process.env.GREEN_API_TOKEN)
     const hasZapiQr = Boolean(process.env.ZAPI_INSTANCE_ID && process.env.ZAPI_TOKEN)
+    const hasTelegram = Boolean(process.env.TELEGRAM_BOT_TOKEN)
     return res.status(200).json({
       ok: true,
-      version: 'v5.3-qrcode',
+      version: 'v5.4-telegram-siri',
       service: 'missoes-whatsapp-cloud-webhook',
       checks: {
         hasGeminiKey: Boolean(geminiApiKey),
+        hasTelegram,
         hasGreenQr,
         hasZapiQr,
         hasWhatsappToken: Boolean(whatsappToken),
@@ -1253,7 +1323,9 @@ export default async function handler(req, res) {
     try {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
 
-      // Normaliza evento de entrada independente do provedor (QR Code ou Meta)
+      // Normaliza evento de entrada independente do provedor (Siri iPhone | Telegram | QR Code | Meta)
+      const telegramToken = process.env.TELEGRAM_BOT_TOKEN || ''
+      const isSiriRequest = req.query?.siri === '1' || body?.source === 'siri'
       let senderPhone = ''
       let replyTarget = ''
       let msgId = ''
@@ -1261,11 +1333,108 @@ export default async function handler(req, res) {
       let directText = ''
       let directMediaUrl = ''
       let directMediaMime = ''
+      let directBase64 = ''
+      let telegramFileId = ''
       let metaMediaId = ''
       let metaPhoneId = phoneNumberId
+      let preAuthorized = false
 
+      // S) Comando direto da Siri no iPhone (Atalhos / Shortcuts -> Responde em voz na Siri E envia cópia pro Telegram!)
+      if (isSiriRequest) {
+        if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret && body?.secret !== webhookUrlSecret) {
+          return res.status(403).json({ ok: false, speech: 'Chave secreta inválida no atalho da Siri.' })
+        }
+        preAuthorized = true
+        senderPhone = 'Siri-iPhone'
+        replyTarget = 'siri:only'
+        msgId = 'siri_' + Date.now()
+        if (body?.audioBase64) {
+          msgType = 'audio'
+          directBase64 = String(body.audioBase64)
+          directMediaMime = String(body.mimeType || 'audio/m4a').split(';')[0].trim()
+        } else {
+          msgType = 'text'
+          directText = String(body?.text || req.query?.text || '').trim()
+        }
+        if (!directText && !directBase64) {
+          return res.status(200).json({ ok: false, speech: 'Não ouvi nenhum comando. Tente novamente.' })
+        }
+      }
+      // T) Bot Oficial do Telegram (100% Nuvem, Sem Aparelho Físico, Zero Banimento!)
+      else if (body?.update_id !== undefined) {
+        if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
+          return res.status(403).json({ error: 'Secret inválido no webhook do Telegram.' })
+        }
+        const tgMsg = body.message || body.edited_message
+        if (!tgMsg || !tgMsg.chat) {
+          return res.status(200).json({ status: 'ignored_tg_update' })
+        }
+        const chatId = String(tgMsg.chat.id)
+        const rawTxt = String(tgMsg.text || tgMsg.caption || '').trim()
+        const tokTemp = await getFirebaseAnonToken()
+        const tgAuthDoc = await fsGetDoc('stores/loja_principal/meta/telegram_auth_chats', tokTemp)
+        const pairedChats = Array.isArray(tgAuthDoc?.chatIds) ? tgAuthDoc.chatIds.map(String) : []
+        const envChats = String(process.env.TELEGRAM_ALLOWED_CHATS || '').split(/[,;\s]+/).filter(Boolean)
+
+        const isPaired = pairedChats.includes(chatId) || envChats.includes(chatId)
+        const activationPass = process.env.TELEGRAM_PAIR_CODE || 'mana2026'
+
+        // Pareamento instantâneo digitando /start mana2026 ou apenas mana2026
+        if (!isPaired) {
+          if (rawTxt.toLowerCase().includes(activationPass.toLowerCase())) {
+            const nextChats = Array.from(new Set([...pairedChats, chatId]))
+            await fsSetDoc('stores/loja_principal/meta/telegram_auth_chats', {
+              chatIds: nextChats,
+              updatedAtMs: Date.now()
+            }, tokTemp)
+            await sendTelegramMessage(
+              chatId,
+              [
+                '✅ *Assessor Financeiro Conectado ao seu Telegram!*',
+                '',
+                '🔒 Sua conta foi autenticada e blindada com sucesso (100% na nuvem, sem depender de celular ligado!).',
+                '🎙️ Você já pode mandar *áudios*, *fotos de cupom/boleto*, *lançamentos* ou *perguntas* — e tudo que você falar pela *Siri no iPhone* também vai chegar aqui!'
+              ].join('\n'),
+              telegramToken
+            )
+            return res.status(200).json({ status: 'telegram_paired', chatId })
+          }
+          await sendTelegramMessage(
+            chatId,
+            '🔒 *Assessor Privado.*\nPara ativar sua conta pela primeira vez, envie o código de segurança: `mana2026`',
+            telegramToken
+          )
+          return res.status(200).json({ status: 'telegram_unpaired_prompted' })
+        }
+
+        if (rawTxt === '/start') {
+          await sendTelegramMessage(chatId, '🤖 *Assessor Online!* Mande um áudio, foto de nota/boleto ou pergunta (ex: "Quanto gastei de cerveja?").', telegramToken)
+          return res.status(200).json({ status: 'telegram_start_ack' })
+        }
+
+        preAuthorized = true
+        senderPhone = `tg_${chatId}`
+        replyTarget = `tg:${chatId}`
+        msgId = `tg_${tgMsg.message_id}_${chatId}`
+
+        if (tgMsg.voice || tgMsg.audio) {
+          msgType = 'audio'
+          telegramFileId = (tgMsg.voice || tgMsg.audio).file_id
+          directMediaMime = String((tgMsg.voice || tgMsg.audio).mime_type || 'audio/ogg').split(';')[0].trim()
+        } else if (Array.isArray(tgMsg.photo) && tgMsg.photo.length > 0) {
+          msgType = 'image'
+          telegramFileId = tgMsg.photo[tgMsg.photo.length - 1].file_id
+          directMediaMime = 'image/jpeg'
+          directText = String(tgMsg.caption || '').trim()
+        } else if (tgMsg.text) {
+          msgType = 'text'
+          directText = rawTxt
+        } else {
+          msgType = 'unsupported'
+        }
+      }
       // A) Formato Green-API (QR Code Gratuito)
-      if (body?.typeWebhook) {
+      else if (body?.typeWebhook) {
         const isIncoming = body.typeWebhook === 'incomingMessageReceived'
         // Também permite "conversa consigo mesmo" (chatId === wid), ignorando respostas do próprio bot (\u200B)
         const isSelfChat = body.typeWebhook === 'outgoingMessageReceived' &&
@@ -1382,7 +1551,9 @@ export default async function handler(req, res) {
         }
       }
 
-      const authCheck = resolveAuthorizedSender(senderPhone, authorizedPhones, defaultStoreEnv)
+      const authCheck = preAuthorized
+        ? { allowed: true, defaultStoreId: STORE_INFO[defaultStoreEnv] ? defaultStoreEnv : 'loja_principal' }
+        : resolveAuthorizedSender(senderPhone, authorizedPhones, defaultStoreEnv)
       if (!authCheck.allowed) {
         return res.status(200).json({ status: 'unauthorized_sender' })
       }
@@ -1419,28 +1590,34 @@ export default async function handler(req, res) {
       if (msgType === 'text') {
         await cardsPromise
       } else if (msgType === 'audio') {
-        if (!directMediaUrl && !metaMediaId) {
+        if (!directBase64 && !telegramFileId && !directMediaUrl && !metaMediaId) {
           await sendWhatsAppReply(replyTarget, '⚠️ Não consegui ler o áudio enviado.', metaPhoneId, whatsappToken)
           return res.status(200).json({ status: 'empty_audio' })
         }
         const [downloaded] = await Promise.all([
-          directMediaUrl
-            ? downloadDirectMediaUrl(directMediaUrl, directMediaMime || 'audio/ogg')
-            : downloadWhatsAppMedia(metaMediaId, whatsappToken, 'audio/ogg'),
+          directBase64
+            ? Promise.resolve({ base64: directBase64, mimeType: directMediaMime || 'audio/m4a' })
+            : telegramFileId
+              ? downloadTelegramFile(telegramFileId, telegramToken, directMediaMime || 'audio/ogg')
+              : directMediaUrl
+                ? downloadDirectMediaUrl(directMediaUrl, directMediaMime || 'audio/ogg')
+                : downloadWhatsAppMedia(metaMediaId, whatsappToken, 'audio/ogg'),
           cardsPromise
         ])
         mediaBase64 = downloaded.base64
         mediaMimeType = downloaded.mimeType
         mediaKind = 'audio'
       } else if (msgType === 'image') {
-        if (!directMediaUrl && !metaMediaId) {
+        if (!telegramFileId && !directMediaUrl && !metaMediaId) {
           await sendWhatsAppReply(replyTarget, '⚠️ Não consegui baixar a foto enviada.', metaPhoneId, whatsappToken)
           return res.status(200).json({ status: 'empty_image' })
         }
         const [downloaded] = await Promise.all([
-          directMediaUrl
-            ? downloadDirectMediaUrl(directMediaUrl, directMediaMime || 'image/jpeg')
-            : downloadWhatsAppMedia(metaMediaId, whatsappToken, 'image/jpeg'),
+          telegramFileId
+            ? downloadTelegramFile(telegramFileId, telegramToken, 'image/jpeg')
+            : directMediaUrl
+              ? downloadDirectMediaUrl(directMediaUrl, directMediaMime || 'image/jpeg')
+              : downloadWhatsAppMedia(metaMediaId, whatsappToken, 'image/jpeg'),
           cardsPromise
         ])
         mediaBase64 = downloaded.base64
@@ -1471,10 +1648,31 @@ export default async function handler(req, res) {
         if (dedupPath) await fsSetDoc(dedupPath, { status: 'done', processedAtMs: Date.now(), sender: senderPhone }, idToken)
       }
 
+      // Helper que responde no canal atual + espelha no Telegram quando acionado pela Siri + devolve texto falado para Siri!
+      const finishWithReply = async (replyText, jsonMeta = {}) => {
+        const waRes = await sendWhatsAppReply(replyTarget, replyText, metaPhoneId, whatsappToken)
+        if (isSiriRequest && telegramToken) {
+          try {
+            const tgAuthDoc = await fsGetDoc('stores/loja_principal/meta/telegram_auth_chats', idToken)
+            const tgChats = Array.isArray(tgAuthDoc?.chatIds) ? tgAuthDoc.chatIds : []
+            const siriEcho = `🎙️ *[Via Siri no iPhone]*\n_"${parsed?.transcription || textInput}"_\n\n${replyText}`
+            for (const cid of tgChats) {
+              await sendTelegramMessage(cid, siriEcho, telegramToken)
+            }
+          } catch {}
+        }
+        return res.status(200).json({
+          ok: true,
+          ...jsonMeta,
+          waSent: Boolean(waRes?.ok),
+          reply: replyText,
+          speech: cleanForSiriSpeech(replyText)
+        })
+      }
+
       if (parsed?.intent === 'help') {
         await markDone()
-        await sendWhatsAppReply(
-          replyTarget,
+        return finishWithReply(
           [
             '🤖 *Seu Assessor Financeiro — Funções Ativas*',
             '',
@@ -1497,33 +1695,25 @@ export default async function handler(req, res) {
             '• _"Quais boletos vencem essa semana?"_',
             '• *resumo* | *desfazer*'
           ].join('\n'),
-          metaPhoneId,
-          whatsappToken
+          { status: 'help_sent' }
         )
-        return res.status(200).json({ status: 'help_sent' })
       }
 
       if (parsed?.intent === 'undo') {
         const undone = await undoLastSenderLaunch(senderPhone, idToken)
         await markDone()
-        if (!undone) {
-          await sendWhatsAppReply(replyTarget, 'ℹ️ Nenhum lançamento recente para desfazer.', metaPhoneId, whatsappToken)
-        } else {
-          await sendWhatsAppReply(
-            replyTarget,
-            `↩️ *Desfeito com sucesso!*\n\nRemovido:\n${(undone.summaryLines || []).join('\n')}`,
-            metaPhoneId,
-            whatsappToken
-          )
-        }
-        return res.status(200).json({ status: 'undo_processed' })
+        return finishWithReply(
+          !undone
+            ? 'ℹ️ Nenhum lançamento recente para desfazer.'
+            : `↩️ *Desfeito com sucesso!*\n\nRemovido:\n${(undone.summaryLines || []).join('\n')}`,
+          { status: 'undo_processed' }
+        )
       }
 
       if (parsed?.intent === 'summary') {
         const summaryMsg = await buildStoreSummaryReply(targetStore, idToken)
         await markDone()
-        await sendWhatsAppReply(replyTarget, summaryMsg, metaPhoneId, whatsappToken)
-        return res.status(200).json({ status: 'summary_sent' })
+        return finishWithReply(summaryMsg, { status: 'summary_sent' })
       }
 
       if (parsed?.intent === 'query') {
@@ -1540,61 +1730,46 @@ export default async function handler(req, res) {
           storeId: targetStore,
           sender: senderPhone,
           transcription: String(parsed.transcription || textInput || ''),
-          summaryLines: [`💬 Resposta enviada no WhatsApp:\n${String(answer).slice(0, 500)}`],
+          summaryLines: [`💬 Resposta do Assessor:\n${String(answer).slice(0, 500)}`],
           undoRecords: [],
           undone: false,
           createdAtHuman: humanBR,
           updatedAtMs: Date.now()
         }, idToken)
         await markDone()
-        const waRes = await sendWhatsAppReply(replyTarget, answer, metaPhoneId, whatsappToken)
-        await fsSetDoc(`stores/${targetStore}/meta/wa_last_reply`, {
-          intent: 'query',
-          to: replyTarget,
-          ok: Boolean(waRes?.ok),
-          detail: String(waRes?.response || waRes?.error || ''),
-          atMs: Date.now()
-        }, idToken)
-        return res.status(200).json({ status: 'query_answered', waSent: Boolean(waRes?.ok) })
+        return finishWithReply(answer, { status: 'query_answered' })
       }
 
       if (parsed?.intent === 'set_budget') {
         const msgBudget = await handleSetBudget(parsed.budgetSpec, targetStore, idToken)
         await markDone()
-        await sendWhatsAppReply(replyTarget, msgBudget, metaPhoneId, whatsappToken)
-        return res.status(200).json({ status: 'budget_set' })
+        return finishWithReply(msgBudget, { status: 'budget_set' })
       }
 
       if (parsed?.intent === 'add_bill') {
         const msgBill = await handleAddBill(parsed.billSpec, targetStore, senderPhone, parsed.transcription || textInput, idToken)
         await markDone()
-        await sendWhatsAppReply(replyTarget, msgBill, metaPhoneId, whatsappToken)
-        return res.status(200).json({ status: 'bill_added' })
+        return finishWithReply(msgBill, { status: 'bill_added' })
       }
 
       if (parsed?.intent === 'list_bills') {
         const msgList = await handleListBills(targetStore, idToken)
         await markDone()
-        await sendWhatsAppReply(replyTarget, msgList, metaPhoneId, whatsappToken)
-        return res.status(200).json({ status: 'bills_listed' })
+        return finishWithReply(msgList, { status: 'bills_listed' })
       }
 
       if (parsed?.intent === 'pay_bill') {
         const msgPaid = await handlePayBillByTitle(parsed.billSpec, targetStore, senderPhone, idToken)
         await markDone()
-        await sendWhatsAppReply(replyTarget, msgPaid, metaPhoneId, whatsappToken)
-        return res.status(200).json({ status: 'bill_paid' })
+        return finishWithReply(msgPaid, { status: 'bill_paid' })
       }
 
       if (!Array.isArray(parsed?.actions) || parsed.actions.length === 0) {
         await markDone()
-        await sendWhatsAppReply(
-          replyTarget,
-          `🤔 Entendi: _"${parsed?.transcription || textInput}"_\n\nNão identifiquei valores ou consulta. Digite *ajuda* para exemplos!`,
-          metaPhoneId,
-          whatsappToken
+        return finishWithReply(
+          `🤔 Entendi: _"${parsed?.transcription || textInput}"_\n\nNão identifiquei valores ou consulta. Diga por exemplo: "Lança 20 reais de pães no cartão".`,
+          { status: 'no_actions_extracted' }
         )
-        return res.status(200).json({ status: 'no_actions_extracted' })
       }
 
       const { receipts, budgetWarnings } = await executeFinancialActions(
@@ -1617,15 +1792,7 @@ export default async function handler(req, res) {
         '💡 _Responda *desfazer* se quiser corrigir._'
       ].filter(v => v !== null)
 
-      const waLaunchRes = await sendWhatsAppReply(replyTarget, replyLines.join('\n'), metaPhoneId, whatsappToken)
-      await fsSetDoc(`stores/${authCheck.defaultStoreId}/meta/wa_last_reply`, {
-        intent: 'launch',
-        to: senderPhone,
-        ok: Boolean(waLaunchRes?.ok),
-        detail: String(waLaunchRes?.response || waLaunchRes?.error || ''),
-        atMs: Date.now()
-      }, idToken)
-      return res.status(200).json({ status: 'launched', count: receipts.length, waSent: Boolean(waLaunchRes?.ok) })
+      return finishWithReply(replyLines.join('\n'), { status: 'launched', count: receipts.length })
     } catch (err) {
       console.error('Erro no webhook Assessor WhatsApp:', err)
       try {
