@@ -293,25 +293,51 @@ async function downloadWhatsAppMedia(mediaId, whatsappToken, defaultMime = 'audi
 }
 
 async function sendWhatsAppReply(toPhone, textBody, phoneNumberId, whatsappToken) {
-  if (!phoneNumberId || !whatsappToken || !toPhone) return
-  await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${whatsappToken}`
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to: toPhone,
-      type: 'text',
-      text: { body: textBody }
-    })
-  }).catch(err => console.error('Falha ao enviar resposta WhatsApp:', err))
+  if (!phoneNumberId || !whatsappToken || !toPhone) {
+    return { ok: false, reason: 'missing_params' }
+  }
+  const cleanDigits = String(toPhone).replace(/\D/g, '')
+  const candidates = [cleanDigits]
+  if (cleanDigits.startsWith('55') && cleanDigits.length === 12) {
+    candidates.push(cleanDigits.slice(0, 4) + '9' + cleanDigits.slice(4))
+  } else if (cleanDigits.startsWith('55') && cleanDigits.length === 13 && cleanDigits[4] === '9') {
+    candidates.push(cleanDigits.slice(0, 4) + cleanDigits.slice(5))
+  }
+
+  let lastStatus = 0
+  let lastText = ''
+  for (const dest of candidates) {
+    try {
+      const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${whatsappToken}`
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: dest,
+          type: 'text',
+          text: { body: String(textBody || '').slice(0, 4000) }
+        })
+      })
+      lastStatus = res.status
+      lastText = await res.text()
+      if (res.ok) {
+        return { ok: true, status: res.status, to: dest, response: lastText.slice(0, 300) }
+      }
+      console.warn(`Meta sendWhatsAppReply (${dest}) HTTP ${res.status}:`, lastText)
+    } catch (err) {
+      lastText = err.message
+      console.error('Falha de rede sendWhatsAppReply:', err)
+    }
+  }
+  return { ok: false, status: lastStatus, error: lastText.slice(0, 400) }
 }
 
-// ---------- Chamada Resiliente ao Gemini ----------
+// ---------- Chamada Resiliente ao Gemini (imune a partes thought:true) ----------
 async function callGeminiJson({ systemInstruction, userParts, geminiApiKey, temperature = 0.1 }) {
-  const models = ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest']
+  const models = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-flash-latest']
   let lastErr = null
 
   for (const model of models) {
@@ -322,7 +348,7 @@ async function callGeminiJson({ systemInstruction, userParts, geminiApiKey, temp
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(7500),
+          signal: AbortSignal.timeout(6500),
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: systemInstruction }] },
             contents: [{ role: 'user', parts: userParts }],
@@ -344,13 +370,20 @@ async function callGeminiJson({ systemInstruction, userParts, geminiApiKey, temp
     }
 
     const data = await res.json()
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || ''
+    const partsArr = data?.candidates?.[0]?.content?.parts || []
+    const jsonPart = [...partsArr].reverse().find(p => !p.thought && typeof p.text === 'string') || partsArr[partsArr.length - 1]
+    const rawText = jsonPart?.text || ''
     if (!rawText) {
       lastErr = `Gemini (${model}) vazio`
       continue
     }
     const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim()
-    return JSON.parse(cleaned)
+    try {
+      return JSON.parse(cleaned)
+    } catch (parseErr) {
+      lastErr = `Gemini (${model}) JSON inválido: ${parseErr.message}`
+      continue
+    }
   }
 
   throw new Error(lastErr || 'Falha ao consultar Gemini')
@@ -1114,7 +1147,7 @@ export default async function handler(req, res) {
     const authCount = isWildcard ? 'meta_verified' : String(authorizedPhones).split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).length
     return res.status(200).json({
       ok: true,
-      version: 'v5.1-advisor',
+      version: 'v5.2-advisor',
       service: 'missoes-whatsapp-cloud-webhook',
       checks: {
         hasGeminiKey: Boolean(geminiApiKey),
@@ -1154,9 +1187,21 @@ export default async function handler(req, res) {
 
       const change = entry?.changes?.[0]?.value
       const msg = change?.messages?.[0]
+      const statusEv = change?.statuses?.[0]
       const metaPhoneId = change?.metadata?.phone_number_id || phoneNumberId
 
       if (!msg) {
+        if (statusEv && statusEv.status === 'failed') {
+          try {
+            const tok = await getFirebaseAnonToken()
+            await fsSetDoc(`stores/${defaultStoreEnv}/meta/wa_last_failed_status`, {
+              recipient: statusEv.recipient_id || '',
+              status: statusEv.status,
+              errors: JSON.stringify(statusEv.errors || []),
+              atMs: Date.now()
+            }, tok)
+          } catch {}
+        }
         return res.status(200).json({ status: 'ignored_non_message_event' })
       }
 
@@ -1315,9 +1360,28 @@ export default async function handler(req, res) {
           idToken,
           geminiApiKey
         })
+        const { humanBR } = getBrazilNowParts()
+        await fsSetDoc(`stores/${targetStore}/state/whatsapp_logs/items/walog_q_${Date.now().toString(36)}`, {
+          id: 'walog_q_' + Date.now().toString(36),
+          storeId: targetStore,
+          sender: senderPhone,
+          transcription: String(parsed.transcription || textInput || ''),
+          summaryLines: [`💬 Resposta enviada no WhatsApp:\n${String(answer).slice(0, 500)}`],
+          undoRecords: [],
+          undone: false,
+          createdAtHuman: humanBR,
+          updatedAtMs: Date.now()
+        }, idToken)
         await markDone()
-        await sendWhatsAppReply(senderPhone, answer, metaPhoneId, whatsappToken)
-        return res.status(200).json({ status: 'query_answered' })
+        const waRes = await sendWhatsAppReply(senderPhone, answer, metaPhoneId, whatsappToken)
+        await fsSetDoc(`stores/${targetStore}/meta/wa_last_reply`, {
+          intent: 'query',
+          to: senderPhone,
+          ok: Boolean(waRes?.ok),
+          detail: String(waRes?.response || waRes?.error || ''),
+          atMs: Date.now()
+        }, idToken)
+        return res.status(200).json({ status: 'query_answered', waSent: Boolean(waRes?.ok) })
       }
 
       if (parsed?.intent === 'set_budget') {
@@ -1379,10 +1443,26 @@ export default async function handler(req, res) {
         '💡 _Responda *desfazer* se quiser corrigir._'
       ].filter(v => v !== null)
 
-      await sendWhatsAppReply(senderPhone, replyLines.join('\n'), metaPhoneId, whatsappToken)
-      return res.status(200).json({ status: 'launched', count: receipts.length })
+      const waLaunchRes = await sendWhatsAppReply(senderPhone, replyLines.join('\n'), metaPhoneId, whatsappToken)
+      await fsSetDoc(`stores/${authCheck.defaultStoreId}/meta/wa_last_reply`, {
+        intent: 'launch',
+        to: senderPhone,
+        ok: Boolean(waLaunchRes?.ok),
+        detail: String(waLaunchRes?.response || waLaunchRes?.error || ''),
+        atMs: Date.now()
+      }, idToken)
+      return res.status(200).json({ status: 'launched', count: receipts.length, waSent: Boolean(waLaunchRes?.ok) })
     } catch (err) {
       console.error('Erro no webhook Assessor WhatsApp:', err)
+      try {
+        const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
+        const change = body?.entry?.[0]?.changes?.[0]?.value
+        const senderPhone = String(change?.messages?.[0]?.from || '').replace(/\D/g, '')
+        const metaPhoneId = change?.metadata?.phone_number_id || phoneNumberId
+        if (senderPhone && whatsappToken && metaPhoneId) {
+          await sendWhatsAppReply(senderPhone, '⚠️ Tive uma instabilidade rápida ao processar sua mensagem. Pode repetir, por favor?', metaPhoneId, whatsappToken)
+        }
+      } catch {}
       return res.status(200).json({ status: 'error_logged', message: err.message })
     }
   }

@@ -84,6 +84,9 @@ export default function WhatsAppAssistantPanel() {
   const {
     financeDaysAll = [],
     financeCreditCardsAll = [],
+    financeCreditExpensesAll = [],
+    financeBillsAll = [],
+    financeBudgetsAll = [],
     whatsappLogsAll = [],
     saveCreditCardExpense,
     saveFinanceDay,
@@ -164,11 +167,49 @@ export default function WhatsAppAssistantPanel() {
 
   async function handleExecuteQuickLaunch(e) {
     if (e) e.preventDefault()
-    if (!messageText.trim()) return
+    const raw = messageText.trim()
+    if (!raw) return
+
+    // Se for uma PERGUNTA ao Assessor (ex: "quanto gastei de cerveja?", "quanto foi de shopping?", "resumo")
+    const isQuestion = /\?|\b(quanto|quais|qual|como t[aá]|resumo|saldo|fatura|boletos?)\b/i.test(raw) && previewActions.length === 0
+    if (isQuestion) {
+      const monthISO = localDateISO().slice(0, 7)
+      const monthItems = (financeCreditExpensesAll || []).filter(x => x.invoiceMonth === monthISO)
+      const qLower = raw.toLowerCase()
+      const catRules = [
+        { key: 'cerveja_lazer', label: '🍺 Cerveja, Bar & Lazer', rx: /cerveja|chopp|bar|bebida|lazer|heineken|brahma/i },
+        { key: 'shopping', label: '🛍️ Shopping & Roupas', rx: /shopping|roupa|t[eê]nis|presente/i },
+        { key: 'mercado', label: '🛒 Mercado', rx: /mercado|supermercado|feira/i },
+        { key: 'combustivel', label: '⛽ Combustível & Uber', rx: /gasolina|combust[ií]vel|posto|uber/i },
+        { key: 'restaurante', label: '🍽️ Restaurante & iFood', rx: /restaurante|ifood|lanche|pizza/i },
+        { key: 'fornecedores', label: '🚚 Fornecedores', rx: /fornecedor|mercadoria/i }
+      ]
+      const hitCat = catRules.find(r => r.rx.test(qLower))
+      if (hitCat) {
+        const matches = monthItems.filter(x => x.category === hitCat.key || hitCat.rx.test(`${x.description || ''} ${x.notes || ''}`))
+        const sum = matches.reduce((s, x) => s + (Number(x.amount) || 0), 0)
+        const budget = (financeBudgetsAll || []).find(b => b.category === hitCat.key)
+        const budgetTxt = budget?.monthlyLimit > 0 ? ` (${Math.round((sum / budget.monthlyLimit) * 100)}% da meta de ${formatCurrency(budget.monthlyLimit)})` : ''
+        setFeedback({
+          type: 'success',
+          text: `${hitCat.label} em ${monthISO}: ${formatCurrency(sum)} em ${matches.length} lançamento(s)${budgetTxt}.`
+        })
+      } else {
+        const totalOpen = monthItems.filter(x => x.status !== 'paid').reduce((s, x) => s + (Number(x.amount) || 0), 0)
+        const pendingBills = (financeBillsAll || []).filter(b => b.status !== 'paid').length
+        setFeedback({
+          type: 'success',
+          text: `📊 Resumo ${storeShort} (${monthISO}): Fatura aberta no cartão = ${formatCurrency(totalOpen)} (${monthItems.length} itens) • ${pendingBills} boleto(s) pendente(s).`
+        })
+      }
+      setMessageText('')
+      return
+    }
+
     if (previewActions.length === 0) {
       setFeedback({
         type: 'error',
-        text: 'Não identifiquei valores na frase. Exemplo: "Passei 450 em 3x no Nubank comprando embalagem" ou "Entrou 1200 no Pix e 500 em dinheiro".'
+        text: 'Diga um lançamento ("Passei 45 de cerveja no cartão") ou faça uma pergunta ("Quanto gastei de cerveja?").'
       })
       return
     }
