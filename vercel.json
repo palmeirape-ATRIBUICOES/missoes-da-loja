@@ -4,5 +4,11 @@
     "api/*.js": {
       "maxDuration": 60
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/api/whatsapp?cron=daily_alerts",
+      "schedule": "0 11 * * *"
+    }
+  ]
 }

@@ -15,6 +15,7 @@ import Feedback from './pages/manager/Feedback'
 import Paystubs from './pages/manager/Paystubs'
 import PublicStore from './pages/PublicStore'
 import PermissionsRequest from './components/PermissionsRequest'
+import FinancialAlertsWatcher from './components/FinancialAlertsWatcher'
 import LabelsGenerator from './pages/manager/LabelsGenerator'
 import CustomerRegister from './pages/customer/CustomerRegister'
 import CustomerLogin from './pages/customer/CustomerLogin'
@@ -81,6 +82,7 @@ function PaystubsPage() { const n = useNavigate(); return <Paystubs onBack={() =
 function AdminFinancePage() { const n = useNavigate(); const { storeId } = useAuth(); return <AdminFinance key={storeId} onBack={() => n('/gerente')} /> }
 function CreditCardPage() { const n = useNavigate(); const { storeId } = useAuth(); return <AdminFinance key={`cc_${storeId}`} initialTab="cartao" onBack={() => n('/gerente')} /> }
 function WhatsAppIAPage() { const n = useNavigate(); const { storeId } = useAuth(); return <AdminFinance key={`wa_${storeId}`} initialTab="whatsapp" onBack={() => n('/gerente')} /> }
+function BillsAndBudgetsPage() { const n = useNavigate(); const { storeId } = useAuth(); return <AdminFinance key={`bb_${storeId}`} initialTab="boletos" onBack={() => n('/gerente')} /> }
 
 function AppRoutes() {
   const { currentUser, isManager, loading, firebaseUser, storeId } = useAuth()
@@ -124,6 +126,7 @@ function AppRoutes() {
   return (
     <StoreProvider key={`store_${storeId}`}>
       <PermissionsRequest />
+      <FinancialAlertsWatcher />
       <Routes>
         <Route path="/pdv" element={<PDVRoute />} />
         <Route path="/gerente" element={isManager ? <ManagerDashboard /> : <Navigate to="/funcionario" />} />
@@ -143,6 +146,7 @@ function AppRoutes() {
         <Route path="/gerente/administracao" element={isManager ? <AdminFinancePage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/cartao-credito" element={isManager ? <CreditCardPage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/whatsapp-ia" element={isManager ? <WhatsAppIAPage /> : <Navigate to="/funcionario" />} />
+        <Route path="/gerente/boletos-metas" element={isManager ? <BillsAndBudgetsPage /> : <Navigate to="/funcionario" />} />
         <Route path="/funcionario" element={!isManager ? <EmployeeDashboard /> : <Navigate to="/gerente" />} />
         <Route path="/funcionario/produtos" element={!isManager ? <ProductsPageFunc /> : <Navigate to="/gerente" />} />
         <Route path="/funcionario/padaria" element={!isManager ? <BakeryPageFunc /> : <Navigate to="/gerente" />} />
@@ -155,7 +159,7 @@ function AppRoutes() {
 
 export default function App() {
   useEffect(() => {
-    const CURRENT_VERSION = 'v5.0'
+    const CURRENT_VERSION = 'v5.1'
     const storedVersion = localStorage.getItem('mdl_app_version')
     if (storedVersion !== CURRENT_VERSION) {
       const clearCaches = async () => {

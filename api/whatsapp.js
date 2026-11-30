@@ -1,11 +1,13 @@
 // ============================================================================
-// Missões da Loja — Webhook Oficial WhatsApp Cloud API (Meta) + Gemini IA
-// Suporta: Áudio de voz (.ogg/.opus/.mp4/.mpeg) e Texto em Português
-// Lança automaticamente:
-//   1) Gastos de Cartão de Crédito (à vista ou parcelado 2x..48x)
-//   2) Receitas / Entradas do Caixa Diário (Pix, Dinheiro, Crédito, Débito, Voucher, Extra)
-//   3) Saídas / Despesas do Caixa Diário (Fornecedores, Boletos, Passagem, Insumos, etc.)
-// Isolamento total por loja: loja_principal (Maná de Deus), loja_bogados (Bogados), loja_bar (Bar)
+// Missões da Loja — Assessor Financeiro Inteligente (WhatsApp Cloud API + Gemini IA)
+// Suporta: Áudio (.ogg/.opus), Texto e FOTO de Cupom Fiscal / Nota / Boleto
+// Pacote Completo v5.1:
+//   1) Gastos de Cartão de Crédito (Loja x Pessoal: Cerveja/Lazer, Shopping, Mercado, etc.)
+//   2) Receitas e Saídas do Caixa Diário (isolado por loja)
+//   3) Consultas Livres ("Quanto gastei de cerveja?", "Shopping x Mercado", "Comparar mês")
+//   4) Leitura de Fotos de Cupons, Comprovantes e Boletos
+//   5) Metas / Teto de Gastos por Categoria com Alerta Automático ("Assessor no Pé")
+//   6) Boletos / Contas a Pagar Agendadas + Cron Matinal de Vencimentos (08h BRT)
 // ============================================================================
 
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'missoes-drive'
@@ -18,7 +20,23 @@ const STORE_INFO = {
   loja_bar: { id: 'loja_bar', shortName: 'Bar', aliases: ['bar', 'loja bar'] }
 }
 
-const VALID_CREDIT_CATEGORIES = ['mercadoria', 'fornecedores', 'insumos', 'equipamentos', 'impostos', 'marketing', 'manutencao', 'outros']
+const CREDIT_CATEGORY_LABELS = {
+  fornecedores: '🚚 Fornecedores / Mercadorias',
+  insumos: '🥐 Atacado / Insumos Padaria',
+  embalagens: '📦 Embalagens & Descartáveis',
+  equipamentos: '🛠️ Equipamentos & Manutenção',
+  servicos: '💻 Sistemas, Impostos & Assinaturas',
+  mercado: '🛒 Mercado / Supermercado',
+  shopping: '🛍️ Shopping, Roupas & Lojas',
+  cerveja_lazer: '🍺 Cerveja, Bar & Lazer',
+  restaurante: '🍽️ Restaurante, Lanche & iFood',
+  combustivel: '⛽ Combustível, Uber & Transporte',
+  saude: '💊 Farmácia & Saúde',
+  casa: '🏠 Casa & Contas Pessoais',
+  outros: '💳 Outros Gastos'
+}
+
+const VALID_CREDIT_CATEGORIES = Object.keys(CREDIT_CATEGORY_LABELS)
 const VALID_INFLOW_CHANNELS = ['credito', 'debito', 'voucher', 'pix', 'dinheiro', 'extra']
 const VALID_OUTFLOW_CATEGORIES = ['passagem', 'boletos', 'depositos', 'fornecedores', 'insumos', 'manutencao', 'impostos', 'outros']
 
@@ -38,7 +56,14 @@ export function getBrazilNowParts(date = new Date()) {
   const dateISO = `${parts.year}-${parts.month}-${parts.day}`
   const monthISO = `${parts.year}-${parts.month}`
   const humanBR = `${parts.day}/${parts.month}/${parts.year}, ${parts.hour}:${parts.minute}:${parts.second}`
-  return { dateISO, monthISO, humanBR }
+  return { dateISO, monthISO, humanBR, dayNum: Number(parts.day) }
+}
+
+export function shiftDateISO(dateStr, deltaDays) {
+  const [y, m, d] = String(dateStr || '').split('-').map(Number)
+  if (!y || !m || !d) return getBrazilNowParts().dateISO
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays))
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
 }
 
 export function shiftMonthISO(monthStr, deltaMonths) {
@@ -46,6 +71,12 @@ export function shiftMonthISO(monthStr, deltaMonths) {
   if (!y || !m) return getBrazilNowParts().monthISO
   const dt = new Date(Date.UTC(y, m - 1 + deltaMonths, 1))
   return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`
+}
+
+export function formatDateBRShort(iso) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso || ''
+  const [y, m, d] = iso.split('-')
+  return `${d}/${m}/${y}`
 }
 
 export function splitInstallmentAmounts(totalAmount, count) {
@@ -70,14 +101,12 @@ export function normalizeBrPhoneVariants(rawPhone) {
   const withDdi = (digits.length === 10 || digits.length === 11) ? ('55' + digits) : digits
   variants.add(withDdi)
 
-  // Se tiver 55 + DDD + 8 dígitos (12 dígitos), gera também com 9º dígito (13 dígitos) e sem DDI
   if (withDdi.startsWith('55') && withDdi.length === 12) {
     const with9 = withDdi.slice(0, 4) + '9' + withDdi.slice(4)
     variants.add(with9)
     variants.add(withDdi.slice(2))
     variants.add(with9.slice(2))
   }
-  // Se tiver 55 + DDD + 9 + 8 dígitos (13 dígitos), gera também sem o 9º dígito (12 dígitos) e sem DDI
   if (withDdi.startsWith('55') && withDdi.length === 13 && withDdi[4] === '9') {
     const without9 = withDdi.slice(0, 4) + withDdi.slice(5)
     variants.add(without9)
@@ -98,14 +127,12 @@ export function resolveAuthorizedSender(senderPhone, authorizedEnv = '', default
     .map(s => s.trim())
     .filter(Boolean)
 
-  // Se o administrador configurou a lista de números autorizados, exige match exato (considerando variantes BR)
   if (rawEntries.length === 0) {
     return { allowed: false, reason: 'NO_AUTHORIZED_PHONES_CONFIGURED', defaultStoreId: defaultStoreEnv }
   }
 
   const senderVariants = new Set(normalizeBrPhoneVariants(senderPhone))
   for (const entry of rawEntries) {
-    // Suporta formato simples "5521964422488" ou vinculado à loja "5521964422488:loja_bogados"
     const [phonePart, storePart] = entry.split(':').map(s => s.trim())
     const entryVariants = normalizeBrPhoneVariants(phonePart)
     if (entryVariants.some(v => senderVariants.has(v))) {
@@ -242,8 +269,8 @@ async function fsDeleteDoc(docPath, idToken) {
   return res.ok || res.status === 404
 }
 
-// ---------- Meta WhatsApp Cloud API Helpers ----------
-async function downloadWhatsAppAudio(mediaId, whatsappToken) {
+// ---------- Meta WhatsApp Cloud API Media & Reply Helpers ----------
+async function downloadWhatsAppMedia(mediaId, whatsappToken, defaultMime = 'audio/ogg') {
   const metaRes = await fetch(`https://graph.facebook.com/v21.0/${mediaId}`, {
     headers: { Authorization: `Bearer ${whatsappToken}` }
   })
@@ -257,12 +284,12 @@ async function downloadWhatsAppAudio(mediaId, whatsappToken) {
     headers: { Authorization: `Bearer ${whatsappToken}` }
   })
   if (!binRes.ok) {
-    throw new Error(`Erro ao baixar áudio da Meta (${binRes.status})`)
+    throw new Error(`Erro ao baixar mídia da Meta (${binRes.status})`)
   }
   const arrayBuf = await binRes.arrayBuffer()
   const base64 = Buffer.from(arrayBuf).toString('base64')
-  const rawMime = String(metaJson.mime_type || 'audio/ogg').split(';')[0].trim()
-  return { base64, mimeType: rawMime || 'audio/ogg' }
+  const rawMime = String(metaJson.mime_type || defaultMime).split(';')[0].trim()
+  return { base64, mimeType: rawMime || defaultMime }
 }
 
 async function sendWhatsAppReply(toPhone, textBody, phoneNumberId, whatsappToken) {
@@ -282,89 +309,8 @@ async function sendWhatsAppReply(toPhone, textBody, phoneNumberId, whatsappToken
   }).catch(err => console.error('Falha ao enviar resposta WhatsApp:', err))
 }
 
-// ---------- Inteligência Artificial Gemini (Áudio e Texto -> JSON Estruturado) ----------
-async function interpretWithGemini({ textInput, audioBase64, audioMimeType, defaultStoreId, configuredCardsByStore, geminiApiKey }) {
-  const { dateISO, monthISO } = getBrazilNowParts()
-  const defaultStoreName = STORE_INFO[defaultStoreId]?.shortName || 'Maná de Deus'
-
-  const cardsContext = Object.entries(configuredCardsByStore || {})
-    .map(([sid, cards]) => `${STORE_INFO[sid]?.shortName || sid}: ${(cards || []).map(c => `${c.name}${c.closingDay ? ` (fecha dia ${c.closingDay})` : ''}`).join(', ') || 'Cartão Principal, Nubank Empresarial, Itaú Empresas'}`)
-    .join(' | ')
-
-  const systemInstruction = `Você é o assistente financeiro inteligente do sistema "Missões da Loja".
-Hoje no Brasil é ${dateISO} (mês atual ${monthISO}).
-A loja padrão deste usuário (caso ele NÃO mencione outra loja) é "${defaultStoreId}" (${defaultStoreName}).
-
-Lojas válidas para "storeId":
-- "loja_principal" -> quando citar Maná, Maná de Deus, Padaria, Principal, Matriz (ou não citar loja e esta for a padrão)
-- "loja_bogados" -> quando citar Bogados, Filial Bogados
-- "loja_bar" -> quando citar Bar
-
-Cartões cadastrados por loja: ${cardsContext}
-
-Sua tarefa: ouvir o áudio ou ler a mensagem do dono e retornar APENAS um objeto JSON válido com a estrutura:
-{
-  "transcription": "transcrição fiel em português do que foi dito ou escrito",
-  "intent": "launch" | "undo" | "summary" | "help" | "unknown",
-  "targetStoreId": "loja_principal" | "loja_bogados" | "loja_bar",
-  "actions": [
-    // Para gasto no CARTÃO DE CRÉDITO da empresa/dono (compras no crédito, parceladas, fatura de cartão):
-    {
-      "kind": "credit_card",
-      "storeId": "loja_principal" | "loja_bogados" | "loja_bar",
-      "cardName": "nome do cartão (ex: Nubank Empresarial, Itaú Empresas, Cartão Principal)",
-      "category": "mercadoria" | "fornecedores" | "insumos" | "equipamentos" | "impostos" | "marketing" | "manutencao" | "outros",
-      "description": "descrição curta e limpa (ex: Compra de Farinha / Embalagens)",
-      "totalAmount": 450.00,
-      "installmentCount": 3,
-      "purchaseDate": "YYYY-MM-DD",
-      "invoiceMonth": "YYYY-MM",
-      "notes": ""
-    },
-    // Para RECEITA / ENTRADA DE VENDAS no caixa diário da loja (ex: "entrou 1200 no pix", "vendi 800 no cartão de crédito da maquininha", "receita de 300 em dinheiro"):
-    {
-      "kind": "cash_inflow",
-      "storeId": "loja_principal" | "loja_bogados" | "loja_bar",
-      "channel": "pix" | "dinheiro" | "debito" | "credito" | "voucher" | "extra",
-      "amount": 1200.00,
-      "name": "nome da entrada (obrigatório se channel='extra', ex: Encomenda Festa)",
-      "date": "YYYY-MM-DD",
-      "mode": "add" | "set"
-    },
-    // Para SAÍDA / PAGAMENTO à vista do caixa diário (ex: "paguei 200 de fornecedor", "saída de 50 de passagem", "paguei boleto de 380"):
-    {
-      "kind": "cash_outflow",
-      "storeId": "loja_principal" | "loja_bogados" | "loja_bar",
-      "category": "passagem" | "boletos" | "depositos" | "fornecedores" | "insumos" | "manutencao" | "impostos" | "outros",
-      "name": "descrição da saída (ex: Boleto Energia / Fornecedor Laticínios)",
-      "amount": 200.00,
-      "paymentMethod": "pix" | "dinheiro" | "debito" | "transferencia",
-      "date": "YYYY-MM-DD"
-    }
-  ]
-}
-
-Regras cruciais de distinção:
-1. Se a pessoa disser "gastei no cartão", "passei no crédito", "comprei em 3x no cartão", "no Nubank/Itaú/Santander/Bradesco/Inter/C6", use kind = "credit_card".
-2. Se a pessoa disser "entrou no crédito", "vendas no crédito da maquininha", "receita de hoje: pix X, crédito Y, débito Z, dinheiro W", isso é RECEITA DE VENDAS DA LOJA -> use kind = "cash_inflow" (um item por canal!). Use mode = "add" por padrão, ou mode = "set" se ela disser "substituir caixa" / "fechamento total do dia".
-3. Se disser "paguei boleto", "paguei fornecedor no pix/dinheiro", "saída de passagem", use kind = "cash_outflow".
-4. Se pedir para cancelar/apagar o último lançamento ("desfazer", "apaga o último", "errei o último"), retorne intent = "undo" e actions = [].
-5. Se pedir resumo, saldo do caixa ou valor da fatura ("qual o resumo", "quanto tá a fatura", "qual o saldo"), retorne intent = "summary" e actions = [].
-6. Se pedir ajuda/como usar ("ajuda", "como funciona"), retorne intent = "help" e actions = [].`
-
-  const userParts = []
-  if (audioBase64) {
-    userParts.push({
-      inlineData: {
-        mimeType: audioMimeType || 'audio/ogg',
-        data: audioBase64
-      }
-    })
-    userParts.push({ text: 'Transcreva este áudio em português e extraia os lançamentos financeiros conforme o esquema JSON.' })
-  } else {
-    userParts.push({ text: `Mensagem do usuário: "${textInput}"` })
-  }
-
+// ---------- Chamada Resiliente ao Gemini ----------
+async function callGeminiJson({ systemInstruction, userParts, geminiApiKey, temperature = 0.1 }) {
   const models = ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest']
   let lastErr = null
 
@@ -376,19 +322,19 @@ Regras cruciais de distinção:
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(7000),
+          signal: AbortSignal.timeout(7500),
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: systemInstruction }] },
             contents: [{ role: 'user', parts: userParts }],
             generationConfig: {
-              temperature: 0.1,
+              temperature,
               responseMimeType: 'application/json'
             }
           })
         }
       )
-    } catch (timeoutOrNetErr) {
-      lastErr = `Gemini (${model}) timeout/rede: ${timeoutOrNetErr.message}`
+    } catch (err) {
+      lastErr = `Gemini (${model}) rede/timeout: ${err.message}`
       continue
     }
 
@@ -400,23 +346,234 @@ Regras cruciais de distinção:
     const data = await res.json()
     const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || ''
     if (!rawText) {
-      lastErr = `Gemini (${model}) retornou resposta vazia`
+      lastErr = `Gemini (${model}) vazio`
       continue
     }
     const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim()
     return JSON.parse(cleaned)
   }
 
-  throw new Error(lastErr || 'Falha ao consultar API Gemini')
+  throw new Error(lastErr || 'Falha ao consultar Gemini')
 }
 
-// ---------- Execução dos Lançamentos no Firestore ----------
-async function executeFinancialActions(actions, defaultStoreId, senderLabel, transcription, idToken, configuredCardsByStore) {
-  const { dateISO, monthISO, humanBR } = getBrazilNowParts()
-  const receipts = []
-  const undoRecords = []
+// ---------- 1) Interpretador Principal (Áudio, Texto e Foto de Cupom/Boleto) ----------
+async function interpretWithGemini({ textInput, mediaBase64, mediaMimeType, mediaKind, defaultStoreId, configuredCardsByStore, geminiApiKey }) {
+  const { dateISO, monthISO } = getBrazilNowParts()
+  const tomorrowISO = shiftDateISO(dateISO, 1)
+  const defaultStoreName = STORE_INFO[defaultStoreId]?.shortName || 'Maná de Deus'
 
-  // Agrupa alterações de caixa por (storeId + date) para fazer 1 leitura + 1 gravação limpa por dia/loja
+  const cardsContext = Object.entries(configuredCardsByStore || {})
+    .map(([sid, cards]) => `${STORE_INFO[sid]?.shortName || sid}: ${(cards || []).map(c => `${c.name}${c.closingDay ? ` (fecha dia ${c.closingDay})` : ''}`).join(', ') || 'Cartão Principal, Nubank, Itaú'}`)
+    .join(' | ')
+
+  const systemInstruction = `Você é o Assessor Financeiro Pessoal e Empresarial do sistema "Missões da Loja".
+Hoje no Brasil é ${dateISO} (amanhã é ${tomorrowISO}, mês atual ${monthISO}).
+A loja padrão é "${defaultStoreId}" (${defaultStoreName}).
+
+Lojas ("storeId"):
+- "loja_principal" -> Maná, Maná de Deus, Padaria, Matriz (ou padrão quando não citar outra loja)
+- "loja_bogados" -> Bogados
+- "loja_bar" -> Bar
+
+Cartões cadastrados: ${cardsContext}
+
+Categorias válidas de Cartão ("category"):
+- Loja: "fornecedores", "insumos", "embalagens", "equipamentos", "servicos"
+- Pessoal / Dia a dia: "mercado", "shopping", "cerveja_lazer" (cerveja, chopp, bebida, barzinho, lazer, festa), "restaurante" (almoço, jantar, lanche, iFood), "combustivel" (gasolina, posto, Uber), "saude" (farmácia, médico), "casa", "outros"
+
+Analise o texto, áudio ou FOTO (cupom fiscal, nota de mercado/shopping, comprovante de maquininha/Pix ou boleto) e retorne APENAS JSON válido:
+{
+  "transcription": "transcrição fiel do áudio, texto ou resumo do que leu na foto",
+  "intent": "launch" | "query" | "set_budget" | "add_bill" | "pay_bill" | "list_bills" | "undo" | "summary" | "help" | "unknown",
+  "targetStoreId": "loja_principal" | "loja_bogados" | "loja_bar",
+  "querySpec": {
+    "question": "pergunta original do usuário (se intent='query')",
+    "searchTerms": ["cerveja", "heineken", "chopp"],
+    "categoryFilter": "" ,
+    "monthKey": "${monthISO}"
+  },
+  "budgetSpec": {
+    "category": "cerveja_lazer" | "shopping" | "mercado" | "restaurante" | "combustivel" | "fornecedores" | "outros",
+    "monthlyLimit": 400.00
+  },
+  "billSpec": {
+    "title": "nome do boleto/conta (ex: Boleto Ambev / Conta de Luz)",
+    "amount": 850.00,
+    "dueDate": "YYYY-MM-DD",
+    "category": "boletos" | "fornecedores" | "impostos" | "casa" | "outros",
+    "scope": "loja" | "pessoal",
+    "recurringMonthly": false
+  },
+  "actions": [
+    {
+      "kind": "credit_card",
+      "storeId": "loja_principal" | "loja_bogados" | "loja_bar",
+      "cardName": "Cartão Principal",
+      "category": "cerveja_lazer",
+      "scope": "pessoal" | "loja",
+      "description": "Cerveja",
+      "totalAmount": 12.90,
+      "installmentCount": 1,
+      "purchaseDate": "${dateISO}",
+      "invoiceMonth": "${monthISO}",
+      "notes": ""
+    },
+    {
+      "kind": "cash_inflow",
+      "storeId": "loja_principal",
+      "channel": "pix" | "dinheiro" | "debito" | "credito" | "voucher" | "extra",
+      "amount": 1200.00,
+      "name": "",
+      "date": "${dateISO}",
+      "mode": "add" | "set"
+    },
+    {
+      "kind": "cash_outflow",
+      "storeId": "loja_principal",
+      "category": "passagem" | "boletos" | "depositos" | "fornecedores" | "insumos" | "manutencao" | "impostos" | "outros",
+      "name": "Fornecedor",
+      "amount": 200.00,
+      "paymentMethod": "pix" | "dinheiro" | "debito",
+      "date": "${dateISO}"
+    }
+  ]
+}
+
+Regras cruciais de roteamento ("intent"):
+1. PERGUNTAS / CONSULTAS DE GASTOS ("quanto gastei de cerveja?", "quanto gastei no shopping?", "quanto foi de mercado?", "quais meus maiores gastos?", "gastei mais esse mês ou mês passado?", "quanto tenho de parcela mês que vem?") -> use intent = "query" e preencha querySpec (inclua sinônimos úteis em searchTerms e a categoryFilter correspondente se houver!).
+2. DEFINIR META / LIMITE ("define limite de cerveja em 400", "meta de shopping 1500 por mês") -> use intent = "set_budget" e preencha budgetSpec.
+3. AGENDAR BOLETO / LEMBRETE DE VENCIMENTO ("me lembra dia 10 do boleto X de 500", "hoje vence o boleto de luz de 380", "agenda conta de água dia 15", ou FOTO DE UM BOLETO A VENCER) -> use intent = "add_bill" e preencha billSpec (se disser "todo mês"/"mensal", recurringMonthly = true).
+4. DAR BAIXA EM BOLETO AGENDADO ("já paguei o boleto X", "baixa o boleto de luz") -> use intent = "pay_bill" e coloque o nome em billSpec.title.
+5. VER BOLETOS / CONTAS A VENCER ("quais boletos vencem?", "o que tem pra pagar essa semana?") -> use intent = "list_bills".
+6. FOTO DE CUPOM FISCAL / COMPROVANTE DE COMPRA: se for nota de mercado, shopping, restaurante, posto ou comprovante de cartão, use intent = "launch" com kind = "credit_card" (ou "cash_outflow" se legenda disser que pagou no pix/dinheiro do caixa), extraindo nome do estabelecimento, categoria correta ("mercado", "shopping", "cerveja_lazer", "restaurante", etc.), escopo ("pessoal" para cerveja/shopping/mercado/restaurante/farmácia/casa, ou "loja" para fornecedores/insumos/embalagens) e valor total!
+7. "desfazer" / "apaga o último" -> intent = "undo".
+8. "resumo" / "saldo" / "fatura geral" -> intent = "summary".
+9. "ajuda" / "funções" -> intent = "help".`
+
+  const userParts = []
+  if (mediaBase64) {
+    userParts.push({
+      inlineData: {
+        mimeType: mediaMimeType || (mediaKind === 'image' ? 'image/jpeg' : 'audio/ogg'),
+        data: mediaBase64
+      }
+    })
+    if (mediaKind === 'image') {
+      userParts.push({
+        text: textInput
+          ? `Analise esta foto junto com a legenda do usuário ("${textInput}") e extraia os dados financeiros conforme o esquema JSON.`
+          : 'Analise esta foto de cupom fiscal, comprovante ou boleto e extraia os dados financeiros conforme o esquema JSON.'
+      })
+    } else {
+      userParts.push({ text: 'Transcreva este áudio em português e extraia a intenção/lançamentos conforme o esquema JSON.' })
+    }
+  } else {
+    userParts.push({ text: `Mensagem do usuário: "${textInput}"` })
+  }
+
+  return callGeminiJson({ systemInstruction, userParts, geminiApiKey, temperature: 0.1 })
+}
+
+// ---------- 2) Consultor IA para Perguntas Livres ("Quanto gastei de cerveja / shopping / mercado...") ----------
+async function answerFinancialQuery({ querySpec, textInput, storeId, idToken, geminiApiKey }) {
+  const { monthISO, dateISO } = getBrazilNowParts()
+  const prevMonth = shiftMonthISO(monthISO, -1)
+  const nextMonth = shiftMonthISO(monthISO, 1)
+  const storeName = STORE_INFO[storeId]?.shortName || 'Maná de Deus'
+
+  const [creditItems, days, bills, budgets] = await Promise.all([
+    fsListCollection(`stores/${storeId}/state/finance_credit_expenses/items`, idToken, 400),
+    fsListCollection(`stores/${storeId}/state/finance_days/items`, idToken, 120),
+    fsListCollection(`stores/${storeId}/state/finance_bills/items`, idToken, 120),
+    fsListCollection(`stores/${storeId}/state/finance_budgets/items`, idToken, 30)
+  ])
+
+  const validCredits = creditItems.filter(c => !c.storeId || c.storeId === storeId)
+  const curMonthCredits = validCredits.filter(c => c.invoiceMonth === monthISO)
+  const prevMonthCredits = validCredits.filter(c => c.invoiceMonth === prevMonth)
+  const nextMonthCredits = validCredits.filter(c => c.invoiceMonth === nextMonth)
+
+  // Agrega totais exatos por categoria no mês atual e anterior (para zero erro matemático!)
+  const catTotalsCur = {}
+  const catTotalsPrev = {}
+  curMonthCredits.forEach(c => {
+    const k = c.category || 'outros'
+    catTotalsCur[k] = Math.round(((catTotalsCur[k] || 0) + (Number(c.amount) || 0)) * 100) / 100
+  })
+  prevMonthCredits.forEach(c => {
+    const k = c.category || 'outros'
+    catTotalsPrev[k] = Math.round(((catTotalsPrev[k] || 0) + (Number(c.amount) || 0)) * 100) / 100
+  })
+
+  // Saídas do caixa do mês atual
+  const curOutflows = []
+  days
+    .filter(d => (!d.storeId || d.storeId === storeId) && String(d.date || '').startsWith(monthISO))
+    .forEach(d => {
+      ;(d.outflows || []).forEach(o => {
+        curOutflows.push({ date: d.date, category: o.category, name: o.name, amount: Number(o.amount) || 0 })
+      })
+    })
+
+  // Lista compacta dos lançamentos para o Gemini cruzar palavras específicas (ex: "cerveja", "heineken", "shopping", etc.)
+  const compactCurCredits = curMonthCredits.map(c => ({
+    d: c.purchaseDate,
+    cat: c.category,
+    scope: c.scope || 'loja',
+    card: c.cardName,
+    desc: c.description,
+    val: Number(c.amount) || 0,
+    parc: c.installmentCount > 1 ? `${c.installmentIndex}/${c.installmentCount}` : '1x'
+  }))
+
+  const compactPrevCredits = prevMonthCredits.slice(0, 80).map(c => ({
+    d: c.purchaseDate,
+    cat: c.category,
+    desc: c.description,
+    val: Number(c.amount) || 0
+  }))
+
+  const budgetMap = {}
+  budgets.forEach(b => { if (b.category && b.monthlyLimit > 0) budgetMap[b.category] = Number(b.monthlyLimit) })
+
+  const advisorSystem = `Você é o Assessor Financeiro Pessoal e Empresarial do Thiago no WhatsApp.
+Hoje é ${dateISO} (mês atual: ${monthISO}, mês anterior: ${prevMonth}, próximo mês: ${nextMonth}).
+Unidade consultada: ${storeName}.
+
+Dados reais do banco de dados:
+- Totais exatos de Cartão por Categoria neste mês (${monthISO}): ${JSON.stringify(catTotalsCur)}
+- Total geral da fatura deste mês (${monthISO}): ${formatBRL(curMonthCredits.reduce((s, x) => s + (Number(x.amount) || 0), 0))}
+- Totais de Cartão por Categoria no mês anterior (${prevMonth}): ${JSON.stringify(catTotalsPrev)}
+- Total geral da fatura do mês anterior (${prevMonth}): ${formatBRL(prevMonthCredits.reduce((s, x) => s + (Number(x.amount) || 0), 0))}
+- Parcelas já comprometidas para o próximo mês (${nextMonth}): ${formatBRL(nextMonthCredits.reduce((s, x) => s + (Number(x.amount) || 0), 0))} (${nextMonthCredits.length} itens)
+- Metas/Limites mensais configurados: ${JSON.stringify(budgetMap)}
+- Todos os gastos detalhados no Cartão neste mês (${monthISO}): ${JSON.stringify(compactCurCredits)}
+- Gastos no Cartão no mês anterior (${prevMonth}): ${JSON.stringify(compactPrevCredits)}
+- Saídas à vista do Caixa neste mês (${monthISO}): ${JSON.stringify(curOutflows.slice(0, 80))}
+- Boletos pendentes: ${JSON.stringify(bills.filter(b => b.status !== 'paid').slice(0, 20).map(b => ({ title: b.title, val: b.amount, due: b.dueDate })))}
+
+Responda em JSON: { "reply": "texto formatado para WhatsApp com *negrito* e emojis" }
+Regras para montar "reply":
+1. Some com 100% de precisão todos os itens que batem com o que o usuário perguntou (por exemplo: se perguntou de cerveja, some itens de cerveja/chopp/bebida/bar; se perguntou de shopping ou mercado, some a categoria e itens correspondentes).
+2. Mostre o *Total Exato em R$*, liste cada compra encontrada (data DD/MM, descrição, cartão e valor) e, se houver meta configurada para a categoria, diga quantos % da meta já usou.
+3. Seja direto, amigável e organizado como um assessor financeiro de verdade no WhatsApp.`
+
+  const res = await callGeminiJson({
+    systemInstruction: advisorSystem,
+    userParts: [{ text: `Pergunta do usuário: "${querySpec?.question || textInput}"` }],
+    geminiApiKey,
+    temperature: 0.15
+  })
+
+  return res?.reply || 'Não encontrei lançamentos para essa consulta.'
+}
+
+// ---------- 3) Execução de Lançamentos + Checagem Automática de Meta ("Assessor no Pé") ----------
+async function executeFinancialActions(actions, defaultStoreId, senderLabel, transcription, idToken, configuredCardsByStore) {
+  const { dateISO, humanBR } = getBrazilNowParts()
+  const receipts = []
+  const budgetWarnings = []
+  const undoRecords = []
   const dayMutationsByKey = new Map()
 
   for (const act of (actions || [])) {
@@ -431,7 +588,6 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
       const pDate = /^\d{4}-\d{2}-\d{2}$/.test(act.purchaseDate || '') ? act.purchaseDate : dateISO
       const cardName = String(act.cardName || 'Cartão Principal').trim()
 
-      // Verifica dia de fechamento do cartão cadastrado, se houver
       let firstMonth = /^\d{4}-\d{2}$/.test(act.invoiceMonth || '') ? act.invoiceMonth : pDate.slice(0, 7)
       const storeCards = configuredCardsByStore[storeId] || []
       const matchedCard = storeCards.find(c => String(c.name || '').trim().toUpperCase() === cardName.toUpperCase())
@@ -443,6 +599,8 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
       }
 
       const category = VALID_CREDIT_CATEGORIES.includes(act.category) ? act.category : 'outros'
+      const personalCats = ['mercado', 'shopping', 'cerveja_lazer', 'restaurante', 'saude', 'casa']
+      const scope = act.scope === 'pessoal' || personalCats.includes(category) ? 'pessoal' : 'loja'
       const description = String(act.description || 'Compra via WhatsApp').trim()
       const amounts = splitInstallmentAmounts(totalVal, count)
       const groupId = 'ccwa_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)
@@ -460,6 +618,7 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
           invoiceMonth: targetMonth,
           cardName,
           category,
+          scope,
           description,
           amount: amounts[idx],
           totalPurchaseAmount: totalVal,
@@ -476,11 +635,31 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
       }
 
       undoRecords.push({ type: 'credit_card', storeId, itemIds: createdIds })
+      const catTitle = CREDIT_CATEGORY_LABELS[category] || category
+      const scopeBadge = scope === 'pessoal' ? '👤 Pessoal' : `🏪 ${storeName}`
       receipts.push(
         count > 1
-          ? `💳 *[${storeName}] Cartão (${cardName})*: ${description} — *${formatBRL(totalVal)}* em *${count}x de ${formatBRL(amounts[0])}* (1ª fatura: ${firstMonth})`
-          : `💳 *[${storeName}] Cartão (${cardName})*: ${description} — *${formatBRL(totalVal)}* à vista (fatura ${firstMonth})`
+          ? `💳 *[${scopeBadge}] ${cardName}* (${catTitle}): ${description} — *${formatBRL(totalVal)}* em *${count}x de ${formatBRL(amounts[0])}*`
+          : `💳 *[${scopeBadge}] ${cardName}* (${catTitle}): ${description} — *${formatBRL(totalVal)}* à vista`
       )
+
+      // Checa se existe meta de gastos para essa categoria neste mês
+      const budgetDoc = await fsGetDoc(`stores/${storeId}/state/finance_budgets/items/${category}`, idToken)
+      if (budgetDoc && Number(budgetDoc.monthlyLimit) > 0) {
+        const allCred = await fsListCollection(`stores/${storeId}/state/finance_credit_expenses/items`, idToken, 300)
+        const spentCat = allCred
+          .filter(x => (!x.storeId || x.storeId === storeId) && x.invoiceMonth === firstMonth && x.category === category)
+          .reduce((s, x) => s + (Number(x.amount) || 0), 0)
+        const limit = Number(budgetDoc.monthlyLimit)
+        const pct = Math.round((spentCat / limit) * 100)
+        if (spentCat > limit) {
+          budgetWarnings.push(`🚨 *META ESTOURADA (${catTitle}):* Você chegou a *${formatBRL(spentCat)}* no mês ${firstMonth} (limite era ${formatBRL(limit)} — passou *${formatBRL(spentCat - limit)}*)!`)
+        } else if (pct >= 80) {
+          budgetWarnings.push(`⚠️ *Alerta do Assessor (${catTitle}):* Você já usou *${pct}%* da sua meta mensal (${formatBRL(spentCat)} de ${formatBRL(limit)}).`)
+        } else {
+          budgetWarnings.push(`🎯 *Meta (${catTitle}):* ${formatBRL(spentCat)} de ${formatBRL(limit)} (${pct}% usado no mês).`)
+        }
+      }
     } else if (act.kind === 'cash_inflow' || act.kind === 'cash_outflow') {
       const amt = Math.max(0, Math.round((Number(act.amount) || 0) * 100) / 100)
       if (amt <= 0) continue
@@ -493,7 +672,6 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
     }
   }
 
-  // Processa entradas e saídas nos caixas diários
   for (const [, group] of dayMutationsByKey.entries()) {
     const { storeId, date, items } = group
     const storeName = STORE_INFO[storeId].shortName
@@ -527,12 +705,12 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
           const id = 'in_wa_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5)
           const name = String(item.name || 'Receita via WhatsApp').trim()
           extraInflows.push({ id, name, amount: item.amount, notes: `WhatsApp (${senderLabel})` })
-          receipts.push(`🟢 *[${storeName}] Receita Extra (${date.split('-').reverse().join('/')})*: ${name} — *+${formatBRL(item.amount)}*`)
+          receipts.push(`🟢 *[${storeName}] Receita Extra (${formatDateBRShort(date)})*: ${name} — *+${formatBRL(item.amount)}*`)
         } else {
           if (item.mode === 'set') inflows[ch] = item.amount
           else inflows[ch] = Math.round((inflows[ch] + item.amount) * 100) / 100
           const chLabel = { pix: 'Pix', dinheiro: 'Dinheiro', credito: 'Crédito', debito: 'Débito', voucher: 'Voucher' }[ch] || ch
-          receipts.push(`🟢 *[${storeName}] Entrada ${chLabel} (${date.split('-').reverse().join('/')})*: *+${formatBRL(item.amount)}* (Acumulado dia: ${formatBRL(inflows[ch])})`)
+          receipts.push(`🟢 *[${storeName}] Entrada ${chLabel} (${formatDateBRShort(date)})*: *+${formatBRL(item.amount)}* (Dia: ${formatBRL(inflows[ch])})`)
         }
       } else if (item.kind === 'cash_outflow') {
         const cat = VALID_OUTFLOW_CATEGORIES.includes(item.category) ? item.category : 'outros'
@@ -540,7 +718,7 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
         const name = String(item.name || 'Saída via WhatsApp').trim()
         const pm = item.paymentMethod || 'pix'
         outflows.push({ id, category: cat, name, amount: item.amount, paymentMethod: pm, notes: `WhatsApp (${senderLabel})` })
-        receipts.push(`🔴 *[${storeName}] Saída do Caixa (${date.split('-').reverse().join('/')})*: ${name} — *-${formatBRL(item.amount)}* (${pm.toUpperCase()})`)
+        receipts.push(`🔴 *[${storeName}] Saída do Caixa (${formatDateBRShort(date)})*: ${name} — *-${formatBRL(item.amount)}* (${pm.toUpperCase()})`)
       }
     }
 
@@ -570,7 +748,6 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
     undoRecords.push({ type: 'finance_day', storeId, date, prevSnapshot })
   }
 
-  // Salva log na loja principal da ação para aparecer ao vivo no painel e permitir "desfazer"
   const primaryStore = actions?.[0]?.storeId && STORE_INFO[actions[0].storeId] ? actions[0].storeId : defaultStoreId
   const logId = 'walog_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)
   if (receipts.length > 0) {
@@ -587,11 +764,156 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
     }, idToken)
   }
 
-  return { receipts, logId, monthISO }
+  return { receipts, budgetWarnings, logId }
 }
 
-// ---------- Desfazer Último Lançamento ----------
-async function undoLastSenderLaunch(senderLabel, defaultStoreId, idToken) {
+// ---------- 4) Boletos Agendados & Metas via WhatsApp ----------
+async function handleAddBill(billSpec, storeId, senderLabel, transcription, idToken) {
+  const { dateISO, humanBR } = getBrazilNowParts()
+  const billId = 'bill_wa_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5)
+  const title = String(billSpec?.title || 'Boleto Agendado').trim()
+  const amount = Math.max(0, Math.round((Number(billSpec?.amount) || 0) * 100) / 100)
+  const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(billSpec?.dueDate || '') ? billSpec.dueDate : dateISO
+  const scope = billSpec?.scope === 'pessoal' ? 'pessoal' : 'loja'
+  const recurringMonthly = Boolean(billSpec?.recurringMonthly)
+
+  await fsSetDoc(`stores/${storeId}/state/finance_bills/items/${billId}`, {
+    id: billId,
+    storeId,
+    title,
+    amount,
+    dueDate,
+    category: billSpec?.category || 'boletos',
+    scope,
+    status: 'pending',
+    paidAtDate: '',
+    recurringMonthly,
+    notes: `Agendado via WhatsApp (${senderLabel})`,
+    updatedBy: `WhatsApp (${senderLabel})`,
+    createdAtHuman: humanBR,
+    updatedAtMs: Date.now()
+  }, idToken)
+
+  await fsSetDoc(`stores/${storeId}/state/whatsapp_logs/items/walog_${Date.now().toString(36)}`, {
+    id: 'walog_' + Date.now().toString(36),
+    storeId,
+    sender: senderLabel,
+    transcription: String(transcription || ''),
+    summaryLines: [`🗓️ Boleto agendado: ${title} — ${formatBRL(amount)} (Vencimento: ${formatDateBRShort(dueDate)})`],
+    undoRecords: [{ type: 'bill', storeId, billId }],
+    undone: false,
+    createdAtHuman: humanBR,
+    updatedAtMs: Date.now()
+  }, idToken)
+
+  return [
+    '🗓️ *Boleto / Lembrete Agendado com Sucesso!*',
+    `📄 *Descrição:* ${title}`,
+    amount > 0 ? `💰 *Valor:* ${formatBRL(amount)}` : null,
+    `📅 *Vencimento:* ${formatDateBRShort(dueDate)}${dueDate === dateISO ? ' *(VENCE HOJE! 🔔)*' : ''}`,
+    recurringMonthly ? '🔁 *Recorrência:* Mensal automática' : null,
+    '',
+    '🔔 _O seu aplicativo vai exibir alerta e notificação automática no vencimento!_'
+  ].filter(Boolean).join('\n')
+}
+
+async function handleListBills(storeId, idToken) {
+  const { dateISO } = getBrazilNowParts()
+  const storeName = STORE_INFO[storeId]?.shortName || 'Maná de Deus'
+  const bills = (await fsListCollection(`stores/${storeId}/state/finance_bills/items`, idToken, 150))
+    .filter(b => (!b.storeId || b.storeId === storeId) && b.status !== 'paid')
+    .sort((a, b) => String(a.dueDate || '').localeCompare(String(b.dueDate || '')))
+
+  if (bills.length === 0) {
+    return `✅ *Nenhum boleto ou conta pendente em ${storeName}!*`
+  }
+
+  const total = bills.reduce((s, b) => s + (Number(b.amount) || 0), 0)
+  const lines = bills.slice(0, 15).map(b => {
+    const statusIcon = b.dueDate < dateISO ? '🚨 ATRASADO' : b.dueDate === dateISO ? '🔔 HOJE' : '🗓️'
+    return `${statusIcon} *${formatDateBRShort(b.dueDate)}* — ${b.title}: *${formatBRL(b.amount)}*`
+  })
+
+  return [
+    `📄 *Boletos & Contas Pendentes (${storeName})*`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    ...lines,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `💰 *Total a Pagar:* ${formatBRL(total)}`,
+    '💡 _Diga "já paguei o boleto X" para dar baixa._'
+  ].join('\n')
+}
+
+async function handlePayBillByTitle(billSpec, storeId, senderLabel, idToken) {
+  const { dateISO, humanBR } = getBrazilNowParts()
+  const search = String(billSpec?.title || '').trim().toLowerCase()
+  const bills = (await fsListCollection(`stores/${storeId}/state/finance_bills/items`, idToken, 150))
+    .filter(b => (!b.storeId || b.storeId === storeId) && b.status !== 'paid')
+
+  const match = bills.find(b => String(b.title || '').toLowerCase().includes(search)) || bills[0]
+  if (!match) {
+    return 'ℹ️ Não encontrei nenhum boleto pendente com esse nome.'
+  }
+
+  await fsSetDoc(`stores/${storeId}/state/finance_bills/items/${match.id}`, {
+    ...match,
+    status: 'paid',
+    paidAtDate: dateISO,
+    updatedBy: `WhatsApp (${senderLabel})`,
+    updatedAtMs: Date.now()
+  }, idToken)
+
+  if (match.recurringMonthly && /^\d{4}-\d{2}-\d{2}$/.test(match.dueDate || '')) {
+    const nextMonth = shiftMonthISO(match.dueDate.slice(0, 7), 1)
+    const nextId = 'bill_rec_' + Date.now().toString(36)
+    await fsSetDoc(`stores/${storeId}/state/finance_bills/items/${nextId}`, {
+      ...match,
+      id: nextId,
+      dueDate: `${nextMonth}-${match.dueDate.slice(8, 10)}`,
+      status: 'pending',
+      paidAtDate: '',
+      createdAtHuman: humanBR,
+      updatedAtMs: Date.now()
+    }, idToken)
+  }
+
+  return `✅ *Baixa realizada!* O boleto *${match.title}* (${formatBRL(match.amount)}) foi marcado como *PAGO* em ${formatDateBRShort(dateISO)}.`
+}
+
+async function handleSetBudget(budgetSpec, storeId, idToken) {
+  const { monthISO } = getBrazilNowParts()
+  const category = VALID_CREDIT_CATEGORIES.includes(budgetSpec?.category) ? budgetSpec.category : 'outros'
+  const limit = Math.max(0, Math.round((Number(budgetSpec?.monthlyLimit) || 0) * 100) / 100)
+  if (limit <= 0) return '⚠️ Informe um valor válido para a meta mensal.'
+
+  await fsSetDoc(`stores/${storeId}/state/finance_budgets/items/${category}`, {
+    id: category,
+    storeId,
+    category,
+    monthlyLimit: limit,
+    updatedBy: 'WhatsApp Assessor',
+    updatedAtMs: Date.now()
+  }, idToken)
+
+  const cred = await fsListCollection(`stores/${storeId}/state/finance_credit_expenses/items`, idToken, 300)
+  const spent = cred
+    .filter(x => (!x.storeId || x.storeId === storeId) && x.invoiceMonth === monthISO && x.category === category)
+    .reduce((s, x) => s + (Number(x.amount) || 0), 0)
+  const pct = Math.round((spent / limit) * 100)
+  const catLabel = CREDIT_CATEGORY_LABELS[category] || category
+
+  return [
+    `🎯 *Meta Mensal Configurada!*`,
+    `Categoria: *${catLabel}*`,
+    `Limite Mensal: *${formatBRL(limit)}*`,
+    `Gasto atual em ${monthISO}: *${formatBRL(spent)}* (${pct}%)`,
+    '',
+    '_Sempre que você lançar gastos nessa categoria, vou te avisar como está sua meta!_'
+  ].join('\n')
+}
+
+// ---------- 5) Desfazer Último Lançamento ----------
+async function undoLastSenderLaunch(senderLabel, idToken) {
   const { humanBR } = getBrazilNowParts()
   const allLogs = []
   for (const sid of Object.keys(STORE_INFO)) {
@@ -610,6 +932,8 @@ async function undoLastSenderLaunch(senderLabel, defaultStoreId, idToken) {
       for (const id of rec.itemIds) {
         await fsDeleteDoc(`stores/${rec.storeId}/state/finance_credit_expenses/items/${id}`, idToken)
       }
+    } else if (rec.type === 'bill' && rec.billId) {
+      await fsDeleteDoc(`stores/${rec.storeId}/state/finance_bills/items/${rec.billId}`, idToken)
     } else if (rec.type === 'finance_day' && rec.date) {
       const docPath = `stores/${rec.storeId}/state/finance_days/items/${rec.date}`
       if (!rec.prevSnapshot?.existed) {
@@ -650,47 +974,113 @@ async function undoLastSenderLaunch(senderLabel, defaultStoreId, idToken) {
   return target
 }
 
-// ---------- Resumo Rápido no WhatsApp ----------
+// ---------- 6) Resumo Executivo + Boletos do Dia ----------
 async function buildStoreSummaryReply(storeId, idToken) {
-  const { monthISO } = getBrazilNowParts()
+  const { monthISO, dateISO } = getBrazilNowParts()
   const storeName = STORE_INFO[storeId]?.shortName || 'Maná de Deus'
 
-  const [monthDoc, days, payroll, creditItems] = await Promise.all([
+  const [monthDoc, days, payroll, creditItems, bills] = await Promise.all([
     fsGetDoc(`stores/${storeId}/state/finance_months/items/${monthISO}`, idToken),
     fsListCollection(`stores/${storeId}/state/finance_days/items`, idToken, 200),
     fsListCollection(`stores/${storeId}/state/finance_payroll/items`, idToken, 200),
-    fsListCollection(`stores/${storeId}/state/finance_credit_expenses/items`, idToken, 300)
+    fsListCollection(`stores/${storeId}/state/finance_credit_expenses/items`, idToken, 300),
+    fsListCollection(`stores/${storeId}/state/finance_bills/items`, idToken, 120)
   ])
 
   const opening = Number(monthDoc?.openingBalance) || 0
   const mDays = days.filter(d => (!d.storeId || d.storeId === storeId) && String(d.date || '').startsWith(monthISO))
   const mPay = payroll.filter(p => (!p.storeId || p.storeId === storeId) && String(p.date || '').startsWith(monthISO))
   const mCredit = creditItems.filter(c => (!c.storeId || c.storeId === storeId) && c.invoiceMonth === monthISO)
+  const dueSoon = bills.filter(b => (!b.storeId || b.storeId === storeId) && b.status !== 'paid' && b.dueDate <= shiftDateISO(dateISO, 2))
 
   const inflows = mDays.reduce((s, d) => s + (Number(d.totalInflows) || 0), 0)
   const outflows = mDays.reduce((s, d) => s + (Number(d.totalOutflows) || 0), 0)
   const paySum = mPay.reduce((s, p) => s + (Number(p.amount) || 0), 0)
   const balance = opening + inflows - outflows - paySum
 
-  const openCredit = mCredit.filter(c => c.status !== 'paid').reduce((s, c) => s + (Number(c.amount) || 0), 0)
-  const paidCredit = mCredit.filter(c => c.status === 'paid').reduce((s, c) => s + (Number(c.amount) || 0), 0)
+  const openCreditLoja = mCredit.filter(c => c.status !== 'paid' && c.scope !== 'pessoal').reduce((s, c) => s + (Number(c.amount) || 0), 0)
+  const openCreditPessoal = mCredit.filter(c => c.status !== 'paid' && c.scope === 'pessoal').reduce((s, c) => s + (Number(c.amount) || 0), 0)
+  const openCreditTotal = openCreditLoja + openCreditPessoal
 
   return [
-    `📊 *Resumo ${storeName} (${monthISO})*`,
+    `📊 *Resumo Assessor — ${storeName} (${monthISO})*`,
     `━━━━━━━━━━━━━━━━━━━━`,
     `💼 *Saldo Atual em Caixa:* ${formatBRL(balance)}`,
     `🟢 Entradas no mês: ${formatBRL(inflows)}`,
     `🔴 Saídas + Folha: ${formatBRL(outflows + paySum)}`,
     `━━━━━━━━━━━━━━━━━━━━`,
-    `💳 *Fatura Cartão em Aberto:* ${formatBRL(openCredit)}`,
-    paidCredit > 0 ? `✅ Fatura já paga no mês: ${formatBRL(paidCredit)}` : null,
-    `📉 *Saldo Projetado Pós-Fatura:* ${formatBRL(balance - openCredit)}`
+    `💳 *Fatura Cartão Total Aberta:* ${formatBRL(openCreditTotal)}`,
+    `   • 🏪 Loja: ${formatBRL(openCreditLoja)}`,
+    `   • 👤 Pessoal: ${formatBRL(openCreditPessoal)}`,
+    `📉 *Caixa Pós-Fatura Loja:* ${formatBRL(balance - openCreditLoja)}`,
+    dueSoon.length > 0 ? `━━━━━━━━━━━━━━━━━━━━\n🔔 *Atenção:* ${dueSoon.length} boleto(s) vencendo hoje/próximos dias!` : null
   ].filter(Boolean).join('\n')
+}
+
+// ---------- 7) Cron Diário Matinal (08:00 BRT) para Alertar Boletos Vencendo Hoje ----------
+async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedPhones }) {
+  if (!phoneNumberId || !whatsappToken) return { sent: 0, reason: 'missing_whatsapp_creds' }
+  const { dateISO, monthISO, dayNum } = getBrazilNowParts()
+  const tomorrowISO = shiftDateISO(dateISO, 1)
+  const idToken = await getFirebaseAnonToken()
+
+  const alertLines = []
+  for (const [sid, info] of Object.entries(STORE_INFO)) {
+    const [bills, cards, creds] = await Promise.all([
+      fsListCollection(`stores/${sid}/state/finance_bills/items`, idToken, 150),
+      fsListCollection(`stores/${sid}/state/finance_credit_cards/items`, idToken, 50),
+      fsListCollection(`stores/${sid}/state/finance_credit_expenses/items`, idToken, 300)
+    ])
+
+    bills
+      .filter(b => (!b.storeId || b.storeId === sid) && b.status !== 'paid')
+      .forEach(b => {
+        if (b.dueDate === dateISO) {
+          alertLines.push(`🔔 *HOJE VENCE (${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
+        } else if (b.dueDate < dateISO) {
+          alertLines.push(`🚨 *VENCIDO (${formatDateBRShort(b.dueDate)} - ${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
+        } else if (b.dueDate === tomorrowISO) {
+          alertLines.push(`⏳ *Vence Amanhã (${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
+        }
+      })
+
+    cards.forEach(card => {
+      if (Number(card.dueDay) === dayNum) {
+        const openSum = creds
+          .filter(c => c.invoiceMonth === monthISO && c.status !== 'paid' && c.cardName === card.name)
+          .reduce((s, c) => s + (Number(c.amount) || 0), 0)
+        if (openSum > 0) {
+          alertLines.push(`💳 *HOJE VENCE FATURA (${card.name}):* *${formatBRL(openSum)}* em aberto`)
+        }
+      }
+    })
+  }
+
+  if (alertLines.length === 0) return { sent: 0, alerts: 0 }
+
+  const phones = String(authorizedPhones || '')
+    .split(/[,;\n]+/)
+    .map(s => s.split(':')[0].replace(/\D/g, ''))
+    .filter(p => p.length >= 10)
+
+  const msgText = [
+    `☀️ *Bom dia! Alerta de Vencimentos (${formatDateBRShort(dateISO)})*`,
+    '',
+    ...alertLines,
+    '',
+    '💡 _Abra o app ou responda "já paguei o boleto X" quando quitar._'
+  ].join('\n')
+
+  for (const ph of phones) {
+    const dest = ph.startsWith('55') ? ph : `55${ph}`
+    await sendWhatsAppReply(dest, msgText, phoneNumberId, whatsappToken)
+  }
+
+  return { sent: phones.length, alerts: alertLines.length }
 }
 
 // ---------- Handler Principal Vercel Serverless ----------
 export default async function handler(req, res) {
-  // CORS para permitir diagnóstico de saúde pelo painel Admin do App
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
@@ -706,13 +1096,25 @@ export default async function handler(req, res) {
   const geminiApiKey = process.env.GEMINI_API_KEY || ''
   const authorizedPhones = process.env.AUTHORIZED_PHONES || ''
   const defaultStoreEnv = process.env.DEFAULT_STORE_ID || 'loja_principal'
+  const expectedWabaId = process.env.WHATSAPP_WABA_ID || '1825456598502641'
 
-  // 1) Diagnóstico seguro de saúde da integração (?health=1) — não expõe nenhuma chave secreta!
+  // 0) Cron Matinal de Alertas de Boletos (08:00 BRT)
+  if (req.method === 'GET' && req.query?.cron === 'daily_alerts') {
+    try {
+      const cronRes = await runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedPhones })
+      return res.status(200).json({ ok: true, cron: cronRes })
+    } catch (e) {
+      return res.status(200).json({ ok: false, error: e.message })
+    }
+  }
+
+  // 1) Diagnóstico seguro de saúde (?health=1)
   if (req.method === 'GET' && req.query?.health === '1') {
     const isWildcard = String(authorizedPhones).trim() === '*'
     const authCount = isWildcard ? 'meta_verified' : String(authorizedPhones).split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).length
     return res.status(200).json({
       ok: true,
+      version: 'v5.1-advisor',
       service: 'missoes-whatsapp-cloud-webhook',
       checks: {
         hasGeminiKey: Boolean(geminiApiKey),
@@ -726,15 +1128,11 @@ export default async function handler(req, res) {
     })
   }
 
-  // Se WEBHOOK_URL_SECRET estiver configurado:
-  // No GET exige ?secret=...; no POST aceita ?secret=... OU payload vindo da WABA oficial configurada
-  const expectedWabaId = process.env.WHATSAPP_WABA_ID || '1825456598502641'
-  if (req.method === 'GET' && webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
-    return res.status(403).json({ error: 'Assinatura de URL do webhook inválida.' })
-  }
-
   // 2) Validação Oficial do Webhook da Meta (GET hub.mode=subscribe)
   if (req.method === 'GET') {
+    if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
+      return res.status(403).json({ error: 'Assinatura de URL do webhook inválida.' })
+    }
     const mode = req.query?.['hub.mode']
     const token = req.query?.['hub.verify_token']
     const challenge = req.query?.['hub.challenge']
@@ -745,7 +1143,7 @@ export default async function handler(req, res) {
     return res.status(403).json({ error: 'Verify token inválido ou requisição não reconhecida.' })
   }
 
-  // 3) Recebimento de Mensagens e Áudios da Meta Cloud API (POST)
+  // 3) Recebimento de Mensagens, Áudios e Fotos da Meta Cloud API (POST)
   if (req.method === 'POST') {
     try {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
@@ -753,11 +1151,11 @@ export default async function handler(req, res) {
       if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret && String(entry?.id || '') !== expectedWabaId) {
         return res.status(403).json({ error: 'Origem de webhook não autorizada.' })
       }
+
       const change = entry?.changes?.[0]?.value
       const msg = change?.messages?.[0]
       const metaPhoneId = change?.metadata?.phone_number_id || phoneNumberId
 
-      // Eventos de status (entregue/lido) não possuem messages[] -> retorna 200 imediatamente
       if (!msg) {
         return res.status(200).json({ status: 'ignored_non_message_event' })
       }
@@ -765,26 +1163,18 @@ export default async function handler(req, res) {
       const senderPhone = String(msg.from || '').replace(/\D/g, '')
       const msgId = String(msg.id || '')
 
-      // Verifica autorização do remetente
       const authCheck = resolveAuthorizedSender(senderPhone, authorizedPhones, defaultStoreEnv)
       if (!authCheck.allowed) {
-        console.warn(`Número não autorizado ignorado: ${senderPhone} (${authCheck.reason})`)
         return res.status(200).json({ status: 'unauthorized_sender' })
       }
 
       if (!geminiApiKey || !whatsappToken) {
-        await sendWhatsAppReply(
-          senderPhone,
-          '⚠️ Servidor conectado, mas faltam as variáveis GEMINI_API_KEY ou WHATSAPP_TOKEN na Vercel.',
-          metaPhoneId,
-          whatsappToken
-        )
+        await sendWhatsAppReply(senderPhone, '⚠️ Servidor conectado, mas faltam chaves na Vercel.', metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'missing_env_keys' })
       }
 
       const idToken = await getFirebaseAnonToken()
 
-      // Proteção inteligente contra duplicidade (só bloqueia se já concluído ou em processamento recente < 25s)
       const safeMsgId = msgId ? msgId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 90) : ''
       const dedupPath = safeMsgId ? `stores/${authCheck.defaultStoreId}/meta/wa_dedup_${safeMsgId}` : ''
       if (dedupPath) {
@@ -795,10 +1185,10 @@ export default async function handler(req, res) {
         await fsSetDoc(dedupPath, { status: 'processing', processedAtMs: Date.now(), sender: senderPhone }, idToken)
       }
 
-      // Extrai conteúdo (Texto ou Áudio de Voz) em paralelo com leitura dos cartões das lojas
       let textInput = ''
-      let audioBase64 = ''
-      let audioMimeType = ''
+      let mediaBase64 = ''
+      let mediaMimeType = ''
+      let mediaKind = ''
       const configuredCardsByStore = {}
 
       const cardsPromise = Promise.all(
@@ -813,19 +1203,34 @@ export default async function handler(req, res) {
       } else if (msg.type === 'audio' || msg.type === 'voice') {
         const mediaId = msg.audio?.id || msg.voice?.id
         if (!mediaId) {
-          await sendWhatsAppReply(senderPhone, '⚠️ Não consegui identificar o arquivo de áudio enviado.', metaPhoneId, whatsappToken)
+          await sendWhatsAppReply(senderPhone, '⚠️ Não consegui ler o áudio enviado.', metaPhoneId, whatsappToken)
           return res.status(200).json({ status: 'empty_audio' })
         }
         const [downloaded] = await Promise.all([
-          downloadWhatsAppAudio(mediaId, whatsappToken),
+          downloadWhatsAppMedia(mediaId, whatsappToken, 'audio/ogg'),
           cardsPromise
         ])
-        audioBase64 = downloaded.base64
-        audioMimeType = downloaded.mimeType
+        mediaBase64 = downloaded.base64
+        mediaMimeType = downloaded.mimeType
+        mediaKind = 'audio'
+      } else if (msg.type === 'image') {
+        const mediaId = msg.image?.id
+        textInput = String(msg.image?.caption || '').trim()
+        if (!mediaId) {
+          await sendWhatsAppReply(senderPhone, '⚠️ Não consegui baixar a foto enviada.', metaPhoneId, whatsappToken)
+          return res.status(200).json({ status: 'empty_image' })
+        }
+        const [downloaded] = await Promise.all([
+          downloadWhatsAppMedia(mediaId, whatsappToken, 'image/jpeg'),
+          cardsPromise
+        ])
+        mediaBase64 = downloaded.base64
+        mediaMimeType = downloaded.mimeType
+        mediaKind = 'image'
       } else {
         await sendWhatsAppReply(
           senderPhone,
-          '🎙️ Envie um *áudio de voz* ou *texto* dizendo o gasto no cartão ou a receita/saída do caixa!\n\nDigite *ajuda* para ver exemplos.',
+          '🎙️📸 Envie *áudio*, *texto* ou *foto de cupom/boleto*!\nDigite *ajuda* para ver tudo o que seu Assessor faz.',
           metaPhoneId,
           whatsappToken
         )
@@ -834,29 +1239,44 @@ export default async function handler(req, res) {
 
       const parsed = await interpretWithGemini({
         textInput,
-        audioBase64,
-        audioMimeType,
+        mediaBase64,
+        mediaMimeType,
+        mediaKind,
         defaultStoreId: authCheck.defaultStoreId,
         configuredCardsByStore,
         geminiApiKey
       })
 
       const targetStore = STORE_INFO[parsed?.targetStoreId] ? parsed.targetStoreId : authCheck.defaultStoreId
+      const markDone = async () => {
+        if (dedupPath) await fsSetDoc(dedupPath, { status: 'done', processedAtMs: Date.now(), sender: senderPhone }, idToken)
+      }
 
       if (parsed?.intent === 'help') {
+        await markDone()
         await sendWhatsAppReply(
           senderPhone,
           [
-            '🤖 *Assistente Financeiro — Missões da Loja*',
+            '🤖 *Seu Assessor Financeiro — Funções Ativas*',
             '',
-            'Você pode mandar *áudio* ou *texto* falando naturalmente:',
-            '• *"Passei 600 reais em 3x no Nubank comprando embalagem pra Maná"*',
-            '• *"Entrou hoje 1.400 no Pix, 850 no débito e 300 em dinheiro"*',
-            '• *"Na Bogados paguei 220 de fornecedor no Pix"*',
+            '💳 *Lançar Gastos (Pessoal ou Loja):*',
+            '• _"Lança 45 de cerveja no cartão"_',
+            '• _"Passei 380 em 3x no shopping"_',
+            '• _"Entrou 1400 no Pix hoje na Maná"_',
             '',
-            'Comandos rápidos:',
-            '• *resumo* (ou *fatura* / *saldo*) → vê caixa e fatura atual',
-            '• *desfazer* → cancela o último lançamento enviado'
+            '📸 *Foto Inteligente:*',
+            '• Envie foto de *cupom fiscal, nota de mercado ou boleto*!',
+            '',
+            '🔍 *Perguntas ao Assessor:*',
+            '• _"Quanto gastei de cerveja esse mês?"_',
+            '• _"Quanto foi de shopping e mercado?"_',
+            '• _"Gastei mais esse mês ou mês passado?"_',
+            '',
+            '🎯 *Metas & Boletos:*',
+            '• _"Define meu limite de cerveja em 400 reais"_',
+            '• _"Me lembra dia 10 que vence o boleto Ambev de 890"_',
+            '• _"Quais boletos vencem essa semana?"_',
+            '• *resumo* | *desfazer*'
           ].join('\n'),
           metaPhoneId,
           whatsappToken
@@ -865,13 +1285,14 @@ export default async function handler(req, res) {
       }
 
       if (parsed?.intent === 'undo') {
-        const undone = await undoLastSenderLaunch(senderPhone, authCheck.defaultStoreId, idToken)
+        const undone = await undoLastSenderLaunch(senderPhone, idToken)
+        await markDone()
         if (!undone) {
-          await sendWhatsAppReply(senderPhone, 'ℹ️ Nenhum lançamento recente encontrado para desfazer.', metaPhoneId, whatsappToken)
+          await sendWhatsAppReply(senderPhone, 'ℹ️ Nenhum lançamento recente para desfazer.', metaPhoneId, whatsappToken)
         } else {
           await sendWhatsAppReply(
             senderPhone,
-            `↩️ *Último lançamento desfeito com sucesso!*\n\nItens removidos:\n${(undone.summaryLines || []).join('\n')}`,
+            `↩️ *Desfeito com sucesso!*\n\nRemovido:\n${(undone.summaryLines || []).join('\n')}`,
             metaPhoneId,
             whatsappToken
           )
@@ -881,21 +1302,64 @@ export default async function handler(req, res) {
 
       if (parsed?.intent === 'summary') {
         const summaryMsg = await buildStoreSummaryReply(targetStore, idToken)
+        await markDone()
         await sendWhatsAppReply(senderPhone, summaryMsg, metaPhoneId, whatsappToken)
         return res.status(200).json({ status: 'summary_sent' })
       }
 
+      if (parsed?.intent === 'query') {
+        const answer = await answerFinancialQuery({
+          querySpec: parsed.querySpec,
+          textInput: parsed.transcription || textInput,
+          storeId: targetStore,
+          idToken,
+          geminiApiKey
+        })
+        await markDone()
+        await sendWhatsAppReply(senderPhone, answer, metaPhoneId, whatsappToken)
+        return res.status(200).json({ status: 'query_answered' })
+      }
+
+      if (parsed?.intent === 'set_budget') {
+        const msgBudget = await handleSetBudget(parsed.budgetSpec, targetStore, idToken)
+        await markDone()
+        await sendWhatsAppReply(senderPhone, msgBudget, metaPhoneId, whatsappToken)
+        return res.status(200).json({ status: 'budget_set' })
+      }
+
+      if (parsed?.intent === 'add_bill') {
+        const msgBill = await handleAddBill(parsed.billSpec, targetStore, senderPhone, parsed.transcription || textInput, idToken)
+        await markDone()
+        await sendWhatsAppReply(senderPhone, msgBill, metaPhoneId, whatsappToken)
+        return res.status(200).json({ status: 'bill_added' })
+      }
+
+      if (parsed?.intent === 'list_bills') {
+        const msgList = await handleListBills(targetStore, idToken)
+        await markDone()
+        await sendWhatsAppReply(senderPhone, msgList, metaPhoneId, whatsappToken)
+        return res.status(200).json({ status: 'bills_listed' })
+      }
+
+      if (parsed?.intent === 'pay_bill') {
+        const msgPaid = await handlePayBillByTitle(parsed.billSpec, targetStore, senderPhone, idToken)
+        await markDone()
+        await sendWhatsAppReply(senderPhone, msgPaid, metaPhoneId, whatsappToken)
+        return res.status(200).json({ status: 'bill_paid' })
+      }
+
       if (!Array.isArray(parsed?.actions) || parsed.actions.length === 0) {
+        await markDone()
         await sendWhatsAppReply(
           senderPhone,
-          `🤔 Ouvi: _"${parsed?.transcription || textInput}"_\n\nNão identifiquei valores para lançar. Diga por exemplo:\n• _"Passei 350 em 2x no Nubank com mercadoria"_\n• _"Entrou 900 no Pix hoje"_`,
+          `🤔 Entendi: _"${parsed?.transcription || textInput}"_\n\nNão identifiquei valores ou consulta. Digite *ajuda* para exemplos!`,
           metaPhoneId,
           whatsappToken
         )
         return res.status(200).json({ status: 'no_actions_extracted' })
       }
 
-      const { receipts } = await executeFinancialActions(
+      const { receipts, budgetWarnings } = await executeFinancialActions(
         parsed.actions,
         authCheck.defaultStoreId,
         senderPhone,
@@ -903,24 +1367,22 @@ export default async function handler(req, res) {
         idToken,
         configuredCardsByStore
       )
-
-      if (dedupPath) {
-        await fsSetDoc(dedupPath, { status: 'done', processedAtMs: Date.now(), sender: senderPhone }, idToken)
-      }
+      await markDone()
 
       const replyLines = [
-        '✅ *Lançamento Registrado no Sistema!*',
-        audioBase64 && parsed.transcription ? `🎙️ _"${parsed.transcription}"_` : null,
+        '✅ *Lançamento Registrado!*',
+        mediaKind && parsed.transcription ? `${mediaKind === 'image' ? '📸' : '🎙️'} _"${parsed.transcription}"_` : null,
         '',
         ...receipts,
+        ...(budgetWarnings.length > 0 ? ['', ...budgetWarnings] : []),
         '',
-        '💡 _Se precisar corrigir, responda *desfazer*._'
+        '💡 _Responda *desfazer* se quiser corrigir._'
       ].filter(v => v !== null)
 
       await sendWhatsAppReply(senderPhone, replyLines.join('\n'), metaPhoneId, whatsappToken)
       return res.status(200).json({ status: 'launched', count: receipts.length })
     } catch (err) {
-      console.error('Erro no webhook WhatsApp:', err)
+      console.error('Erro no webhook Assessor WhatsApp:', err)
       return res.status(200).json({ status: 'error_logged', message: err.message })
     }
   }

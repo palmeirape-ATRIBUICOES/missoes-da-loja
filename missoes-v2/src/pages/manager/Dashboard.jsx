@@ -6,11 +6,13 @@ import StoreWalletBanner from '../../components/StoreWalletBanner'
 
 export default function ManagerDashboard() {
   const { currentUser, store, logout } = useAuth()
-  const { currentWeekKey, globalsWeek, globalsOpen, tasksAll, activeEmployees, products, pdvSales, feedbackAll, contrachequesAll, customersAll, customerOrdersAll, shoppingListsAll, financeCreditExpensesAll } = useStore()
+  const { currentWeekKey, globalsWeek, globalsOpen, tasksAll, activeEmployees, products, pdvSales, feedbackAll, contrachequesAll, customersAll, customerOrdersAll, shoppingListsAll, financeCreditExpensesAll, financeBillsAll } = useStore()
   const navigate = useNavigate()
 
   const currentMonthStr = new Date().getFullYear() + '-' + String(new Date().getMonth() + 1).padStart(2, '0')
+  const todayISO = currentMonthStr + '-' + String(new Date().getDate()).padStart(2, '0')
   const openCreditCount = (financeCreditExpensesAll || []).filter(x => x.invoiceMonth === currentMonthStr && x.status !== 'paid').length
+  const urgentBillsCount = (financeBillsAll || []).filter(b => b.status !== 'paid' && b.dueDate && b.dueDate <= todayISO).length
 
   const todaySales = pdvSales.filter(s => {
     const d = s.createdAtHuman?.split(',')[0]?.trim()
@@ -21,7 +23,8 @@ export default function ManagerDashboard() {
   const tabs = [
     { key: 'administracao', icon: '🏛️', label: 'Administração & Caixa', color: 'from-slate-800 to-indigo-900', action: () => navigate('/gerente/administracao') },
     { key: 'cartao-credito', icon: '💳', label: 'Cartão de Crédito', color: 'from-violet-600 to-purple-800', badge: openCreditCount, action: () => navigate('/gerente/cartao-credito') },
-    { key: 'whatsapp-ia', icon: '📲', label: 'WhatsApp & Voz IA', color: 'from-emerald-600 to-green-700', action: () => navigate('/gerente/whatsapp-ia') },
+    { key: 'boletos-metas', icon: '🔔', label: 'Boletos & Metas', color: 'from-amber-500 to-rose-600', badge: urgentBillsCount, action: () => navigate('/gerente/boletos-metas') },
+    { key: 'whatsapp-ia', icon: '📲', label: 'Assessor WhatsApp', color: 'from-emerald-600 to-green-700', action: () => navigate('/gerente/whatsapp-ia') },
     { key: 'pdv', icon: '🖥️', label: 'Abrir PDV', color: 'from-emerald-500 to-emerald-600', action: () => navigate('/pdv') },
     { key: 'compras', icon: '🛒', label: 'Lista de Compras', color: 'from-emerald-600 to-teal-700', badge: (shoppingListsAll || []).filter(l => l.status !== 'completed').length, action: () => navigate('/gerente/compras') },
     { key: 'pedidos-clientes', icon: '🛍️', label: 'Pedidos Clientes', color: 'from-fuchsia-600 to-pink-700', badge: (customerOrdersAll || []).filter(o => o.status === 'pending' || o.status === 'preparing').length, action: () => navigate('/gerente/pedidos-clientes') },

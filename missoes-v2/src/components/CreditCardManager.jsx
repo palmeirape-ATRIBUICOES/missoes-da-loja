@@ -57,6 +57,7 @@ export default function CreditCardManager({
   const [isManualCard, setIsManualCard] = useState(false)
   const [manualCardName, setManualCardName] = useState('')
   const [category, setCategory] = useState('fornecedores')
+  const [scope, setScope] = useState('loja')
   const [description, setDescription] = useState('')
   const [amountInput, setAmountInput] = useState('')
   const [installmentCount, setInstallmentCount] = useState(1)
@@ -66,6 +67,7 @@ export default function CreditCardManager({
   const [savingExp, setSavingExp] = useState(false)
 
   // Filters
+  const [filterScope, setFilterScope] = useState('ALL')
   const [filterCard, setFilterCard] = useState('ALL')
   const [filterCategory, setFilterCategory] = useState('ALL')
   const [filterStatus, setFilterStatus] = useState('ALL')
@@ -128,6 +130,8 @@ export default function CreditCardManager({
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return creditMetrics.items.filter(item => {
+      const itemScope = item.scope || 'loja'
+      if (filterScope !== 'ALL' && itemScope !== filterScope) return false
       if (filterCard !== 'ALL' && item.cardName !== filterCard) return false
       if (filterCategory !== 'ALL' && item.category !== filterCategory) return false
       if (filterStatus !== 'ALL' && item.status !== filterStatus) return false
@@ -137,7 +141,7 @@ export default function CreditCardManager({
       }
       return true
     })
-  }, [creditMetrics.items, filterCard, filterCategory, filterStatus, searchQuery])
+  }, [creditMetrics.items, filterScope, filterCard, filterCategory, filterStatus, searchQuery])
 
   const filteredSubtotal = useMemo(
     () => filteredItems.reduce((s, x) => s + (Number(x.amount) || 0), 0),
@@ -205,6 +209,7 @@ export default function CreditCardManager({
           invoiceMonth: targetMonth,
           cardName: finalCard,
           category,
+          scope,
           description: finalDesc,
           amount: amt,
           notes
@@ -216,6 +221,7 @@ export default function CreditCardManager({
           invoiceMonth: targetMonth,
           cardName: finalCard,
           category,
+          scope,
           description: finalDesc,
           totalPurchaseAmount: amt,
           amount: amt,
@@ -618,11 +624,33 @@ export default function CreditCardManager({
                 )}
               </div>
 
-              {/* Category Pills */}
-              <div>
-                <label className="text-xs font-bold text-slate-600 uppercase block mb-1.5">
-                  Categoria do Gasto
-                </label>
+              {/* Escopo Loja vs Pessoal + Category Pills */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-slate-600 uppercase">
+                    Categoria & Tipo do Gasto
+                  </label>
+                  <div className="inline-flex rounded-xl bg-slate-100 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setScope('loja')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                        scope === 'loja' ? 'bg-white text-indigo-800 shadow-xs' : 'text-slate-500'
+                      }`}
+                    >
+                      🏪 Loja
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setScope('pessoal')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                        scope === 'pessoal' ? 'bg-white text-pink-700 shadow-xs' : 'text-slate-500'
+                      }`}
+                    >
+                      👤 Pessoal
+                    </button>
+                  </div>
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {CREDIT_CARD_CATEGORIES.map(cat => {
                     const active = category === cat.key
@@ -630,7 +658,11 @@ export default function CreditCardManager({
                       <button
                         key={cat.key}
                         type="button"
-                        onClick={() => setCategory(cat.key)}
+                        onClick={() => {
+                          setCategory(cat.key)
+                          if (cat.scope === 'pessoal') setScope('pessoal')
+                          else if (cat.scope === 'loja') setScope('loja')
+                        }}
                         className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer transition ${
                           active
                             ? 'bg-violet-700 text-white shadow-xs'
@@ -978,6 +1010,28 @@ export default function CreditCardManager({
               </div>
             </div>
 
+            {/* Escopo Rápido (Todos | Loja | Pessoal) */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {[
+                { key: 'ALL', label: '📋 Todos os Gastos' },
+                { key: 'loja', label: `🏪 Só ${store?.shortName || 'Loja'}` },
+                { key: 'pessoal', label: '👤 Só Pessoais (Cerveja, Shopping, Mercado...)' }
+              ].map(opt => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setFilterScope(opt.key)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition ${
+                    filterScope === opt.key
+                      ? 'bg-violet-700 text-white shadow-xs'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
             {/* Filter Controls */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
               <input
@@ -1046,6 +1100,11 @@ export default function CreditCardManager({
                             <span className="font-extrabold text-sm text-slate-900 truncate">
                               {item.description}
                             </span>
+                            {item.scope === 'pessoal' && (
+                              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-pink-100 text-pink-800 border border-pink-200">
+                                👤 Pessoal
+                              </span>
+                            )}
                             {(item.installmentCount || 1) > 1 && (
                               <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200">
                                 Parcela {item.installmentIndex}/{item.installmentCount}

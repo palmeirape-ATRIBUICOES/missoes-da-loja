@@ -6,7 +6,7 @@ import {
 } from 'firebase/firestore'
 import { useAuth } from './useAuth'
 import { weekKey, monthKey, normalizeWeekKeyLoose, nowHuman, STORE_MAP, normalizePersonKey, digitsOnly } from '../utils/constants'
-import { shiftMonthISO, splitInstallmentAmounts } from '../utils/financeUtils'
+import { localDateISO, shiftMonthISO, splitInstallmentAmounts } from '../utils/financeUtils'
 
 const StoreContext = createContext(null)
 
@@ -47,6 +47,8 @@ export function StoreProvider({ children }) {
   const [rawFinancePayrollAll, setFinancePayrollAll] = useState([])
   const [financeCreditCardsAll, setFinanceCreditCardsAll] = useState([])
   const [financeCreditExpensesAll, setFinanceCreditExpensesAll] = useState([])
+  const [financeBillsAll, setFinanceBillsAll] = useState([])
+  const [financeBudgetsAll, setFinanceBudgetsAll] = useState([])
   const [whatsappLogsAll, setWhatsappLogsAll] = useState([])
   const [otherStoreRegistry, setOtherStoreRegistry] = useState({ names: [], cpfs: [] })
   const [loading, setLoading] = useState(true)
@@ -375,12 +377,33 @@ export function StoreProvider({ children }) {
         docs.sort((a, b) => ((b.updatedAtMs || 0) - (a.updatedAtMs || 0)))
         setWhatsappLogsAll(docs)
       }, (err) => console.warn('whatsapp_logs snapshot error:', err)))
+
+      const billsQ = query(colRef('state/finance_bills/items'))
+      unsubs.push(onSnapshot(billsQ, (qs) => {
+        if (cancelled) return
+        const docs = qs.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(d => !d.storeId || d.storeId === storeId)
+        docs.sort((a, b) => String(a.dueDate || '').localeCompare(String(b.dueDate || '')))
+        setFinanceBillsAll(docs)
+      }, (err) => console.warn('finance_bills snapshot error:', err)))
+
+      const budgetsQ = query(colRef('state/finance_budgets/items'))
+      unsubs.push(onSnapshot(budgetsQ, (qs) => {
+        if (cancelled) return
+        const docs = qs.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(d => !d.storeId || d.storeId === storeId)
+        setFinanceBudgetsAll(docs)
+      }, (err) => console.warn('finance_budgets snapshot error:', err)))
     } else {
       setFinanceMonthsAll([])
       setFinanceDaysAll([])
       setFinancePayrollAll([])
       setFinanceCreditCardsAll([])
       setFinanceCreditExpensesAll([])
+      setFinanceBillsAll([])
+      setFinanceBudgetsAll([])
       setWhatsappLogsAll([])
     }
 
@@ -841,6 +864,7 @@ export function StoreProvider({ children }) {
         invoiceMonth: String(expData.invoiceMonth || '').trim(),
         cardName: String(expData.cardName || 'Cartão Principal').trim(),
         category: expData.category || 'outros',
+        scope: expData.scope || 'loja',
         description: String(expData.description || 'Compra no Crédito').trim(),
         amount: Math.max(0, Number(expData.amount) || 0),
         totalPurchaseAmount: Math.max(0, Number(expData.totalPurchaseAmount ?? expData.amount) || 0),
@@ -879,6 +903,7 @@ export function StoreProvider({ children }) {
         invoiceMonth: targetMonth,
         cardName: String(expData.cardName || 'Cartão Principal').trim(),
         category: expData.category || 'outros',
+        scope: expData.scope || 'loja',
         description: String(expData.description || 'Compra no Crédito').trim(),
         amount: instAmt,
         totalPurchaseAmount: totalVal,
@@ -1031,6 +1056,103 @@ export function StoreProvider({ children }) {
     }, { merge: true })
   }
 
+  async function saveFinanceBill(billData) {
+    if (!storeId) throw new Error('Loja não identificada')
+    const billId = billData.id || ('bill_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6))
+    const ref = doc(db, 'stores', storeId, 'state/finance_bills/items', billId)
+    const clean = JSON.parse(JSON.stringify({
+      id: billId,
+      storeId,
+      title: String(billData.title || 'Boleto / Conta').trim(),
+      amount: Math.max(0, Number(billData.amount) || 0),
+      dueDate: String(billData.dueDate || '').trim(),
+      category: billData.category || 'boletos',
+      scope: billData.scope || 'loja',
+      status: billData.status || 'pending',
+      paidAtDate: String(billData.paidAtDate || ''),
+      recurringMonthly: Boolean(billData.recurringMonthly),
+      notes: String(billData.notes || '').trim(),
+      updatedBy: currentUser || 'GERENTE',
+      createdAtHuman: billData.createdAtHuman || nowHuman(),
+      updatedAtMs: Date.now()
+    }))
+    await setDoc(ref, { ...clean, updatedAt: serverTimestamp() }, { merge: true })
+    return billId
+  }
+
+  async function deleteFinanceBill(id) {
+    if (!storeId || !id) return
+    await deleteDoc(doc(db, 'stores', storeId, 'state/finance_bills/items', id))
+  }
+
+  async function payFinanceBill(bill, { paymentDate, deductFromCashbox = true, paymentChannel = 'pix' } = {}) {
+    if (!storeId || !bill?.id) return
+    const pDate = paymentDate || localDateISO()
+    await setDoc(doc(db, 'stores', storeId, 'state/finance_bills/items', bill.id), {
+      status: 'paid',
+      paidAtDate: pDate,
+      updatedBy: currentUser || 'GERENTE',
+      updatedAtMs: Date.now(),
+      updatedAt: serverTimestamp()
+    }, { merge: true })
+
+    // Se for recorrente mensal, já cria o boleto do próximo mês automaticamente!
+    if (bill.recurringMonthly && /^\d{4}-\d{2}-\d{2}$/.test(bill.dueDate || '')) {
+      const nextMonth = shiftMonthISO(bill.dueDate.slice(0, 7), 1)
+      const dayPart = bill.dueDate.slice(8, 10)
+      await saveFinanceBill({
+        title: bill.title,
+        amount: bill.amount,
+        dueDate: `${nextMonth}-${dayPart}`,
+        category: bill.category || 'boletos',
+        scope: bill.scope || 'loja',
+        status: 'pending',
+        recurringMonthly: true,
+        notes: bill.notes || ''
+      })
+    }
+
+    if (deductFromCashbox && bill.scope !== 'pessoal' && Number(bill.amount) > 0 && pDate) {
+      const existingDay = financeDaysAll.find(d => d.date === pDate)
+      const newOutflow = {
+        id: 'out_bill_' + Date.now().toString(36),
+        category: bill.category || 'boletos',
+        name: `${bill.title}`,
+        amount: Number(bill.amount),
+        paymentMethod: paymentChannel || 'pix',
+        notes: `Baixa de vencimento (${bill.dueDate})`
+      }
+      await saveFinanceDay({
+        date: pDate,
+        inflows: existingDay?.inflows || { credito: 0, debito: 0, voucher: 0, pix: 0, dinheiro: 0 },
+        extraInflows: existingDay?.extraInflows || [],
+        outflows: [...(existingDay?.outflows || []), newOutflow],
+        notes: existingDay?.notes || ''
+      })
+    }
+  }
+
+  async function saveFinanceBudget(budgetData) {
+    if (!storeId || !budgetData?.category) return
+    const docId = String(budgetData.category).trim()
+    const ref = doc(db, 'stores', storeId, 'state/finance_budgets/items', docId)
+    const clean = JSON.parse(JSON.stringify({
+      id: docId,
+      storeId,
+      category: docId,
+      monthlyLimit: Math.max(0, Number(budgetData.monthlyLimit) || 0),
+      updatedBy: currentUser || 'GERENTE',
+      updatedAtMs: Date.now()
+    }))
+    await setDoc(ref, { ...clean, updatedAt: serverTimestamp() }, { merge: true })
+    return docId
+  }
+
+  async function deleteFinanceBudget(categoryKey) {
+    if (!storeId || !categoryKey) return
+    await deleteDoc(doc(db, 'stores', storeId, 'state/finance_budgets/items', categoryKey))
+  }
+
   async function incrementEmployeePoints(user, amount) {
     const ref = stateRef('scores')
     const snap = await getDoc(ref)
@@ -1069,6 +1191,8 @@ export function StoreProvider({ children }) {
       financePayrollAll, saveFinancePayroll, deleteFinancePayroll,
       financeCreditCardsAll, saveCreditCardConfig, deleteCreditCardConfig,
       financeCreditExpensesAll, saveCreditCardExpense, deleteCreditCardExpense, settleCreditCardInvoice,
+      financeBillsAll, saveFinanceBill, deleteFinanceBill, payFinanceBill,
+      financeBudgetsAll, saveFinanceBudget, deleteFinanceBudget,
       whatsappLogsAll, saveWhatsappLog, undoWhatsappLog,
       isForbiddenCrossStoreEmployee,
       cfgRef, stateRef, colRef

@@ -33,13 +33,19 @@ export const PAYMENT_CHANNELS = [
 ]
 
 export const CREDIT_CARD_CATEGORIES = [
-  { key: 'fornecedores', label: 'Fornecedores / Mercadorias', icon: '🚚', color: '#6366f1', badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-  { key: 'insumos', label: 'Atacado / Insumos Padaria', icon: '🛒', color: '#10b981', badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  { key: 'equipamentos', label: 'Equipamentos & Manutenção', icon: '🛠️', color: '#f59e0b', badgeClass: 'bg-amber-50 text-amber-700 border-amber-200' },
-  { key: 'embalagens', label: 'Embalagens & Descartáveis', icon: '📦', color: '#0ea5e9', badgeClass: 'bg-sky-50 text-sky-700 border-sky-200' },
-  { key: 'combustivel', label: 'Combustível & Transporte', icon: '⛽', color: '#f97316', badgeClass: 'bg-orange-50 text-orange-700 border-orange-200' },
-  { key: 'servicos', label: 'Assinaturas, Internet & Sistemas', icon: '💻', color: '#8b5cf6', badgeClass: 'bg-violet-50 text-violet-700 border-violet-200' },
-  { key: 'outros', label: 'Outros Gastos no Crédito', icon: '💳', color: '#64748b', badgeClass: 'bg-slate-100 text-slate-700 border-slate-200' }
+  { key: 'fornecedores', label: 'Fornecedores / Mercadorias', icon: '🚚', scope: 'loja', color: '#6366f1', badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  { key: 'insumos', label: 'Atacado / Insumos Padaria', icon: '🥐', scope: 'loja', color: '#10b981', badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  { key: 'embalagens', label: 'Embalagens & Descartáveis', icon: '📦', scope: 'loja', color: '#0ea5e9', badgeClass: 'bg-sky-50 text-sky-700 border-sky-200' },
+  { key: 'equipamentos', label: 'Equipamentos & Manutenção', icon: '🛠️', scope: 'loja', color: '#f59e0b', badgeClass: 'bg-amber-50 text-amber-700 border-amber-200' },
+  { key: 'servicos', label: 'Sistemas, Impostos & Assinaturas', icon: '💻', scope: 'loja', color: '#8b5cf6', badgeClass: 'bg-violet-50 text-violet-700 border-violet-200' },
+  { key: 'mercado', label: 'Mercado / Supermercado', icon: '🛒', scope: 'pessoal', color: '#16a34a', badgeClass: 'bg-green-50 text-green-700 border-green-200' },
+  { key: 'shopping', label: 'Shopping, Roupas & Lojas', icon: '🛍️', scope: 'pessoal', color: '#ec4899', badgeClass: 'bg-pink-50 text-pink-700 border-pink-200' },
+  { key: 'cerveja_lazer', label: 'Cerveja, Bar & Lazer', icon: '🍺', scope: 'pessoal', color: '#eab308', badgeClass: 'bg-yellow-50 text-yellow-800 border-yellow-200' },
+  { key: 'restaurante', label: 'Restaurante, Lanche & iFood', icon: '🍽️', scope: 'pessoal', color: '#ef4444', badgeClass: 'bg-rose-50 text-rose-700 border-rose-200' },
+  { key: 'combustivel', label: 'Combustível, Uber & Transporte', icon: '⛽', scope: 'ambos', color: '#f97316', badgeClass: 'bg-orange-50 text-orange-700 border-orange-200' },
+  { key: 'saude', label: 'Farmácia & Saúde', icon: '💊', scope: 'pessoal', color: '#06b6d4', badgeClass: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
+  { key: 'casa', label: 'Casa & Contas Pessoais', icon: '🏠', scope: 'pessoal', color: '#0d9488', badgeClass: 'bg-teal-50 text-teal-700 border-teal-200' },
+  { key: 'outros', label: 'Outros Gastos no Crédito', icon: '💳', scope: 'ambos', color: '#64748b', badgeClass: 'bg-slate-100 text-slate-700 border-slate-200' }
 ]
 
 export const DEFAULT_CREDIT_CARDS = [

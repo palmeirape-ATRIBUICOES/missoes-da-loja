@@ -64,3 +64,23 @@ self.addEventListener('fetch', e => {
       })
   );
 });
+
+// Clique em Notificação de Boleto / Meta -> Foca ou abre o painel de Boletos & Alertas
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const targetHash = (event.notification.data && event.notification.data.url) || './#/gerente/boletos-metas';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          client.focus();
+          client.postMessage({ type: 'OPEN_HASH', hash: '#/gerente/boletos-metas' });
+          return;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetHash);
+      }
+    })
+  );
+});

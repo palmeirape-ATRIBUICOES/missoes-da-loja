@@ -13,13 +13,18 @@ const CARD_KEYWORDS = [
 ]
 
 const CREDIT_CAT_RULES = [
-  { key: 'mercadoria', rx: /\b(mercadoria|estoque|farinha|trigo|ovos|acucar|açúcar|bebida|refrigerante|cerveja|compra de produto|produtos)\b/i },
-  { key: 'fornecedores', rx: /\b(fornecedor|fornecedores|atacad[aã]o|assa[ií]|makro|distribuidora|latic[ií]nios|fribal|ambev)\b/i },
-  { key: 'insumos', rx: /\b(insumo|insumos|embalagem|embalagens|sacola|sacolas|papel|gas|gás| descart[aá]ve)\b/i },
-  { key: 'equipamentos', rx: /\b(equipamento|equipamentos|forno|freezer|geladeira|balc[aã]o|maquina|máquina|computador|celular)\b/i },
-  { key: 'manutencao', rx: /\b(manuten[cç][aã]o|conserto|reparo|pe[cç]a|eletricista|encanador|obra|reforma)\b/i },
-  { key: 'impostos', rx: /\b(imposto|impostos|taxa|das|simples|alvar[aá]|contador|tarifa|anuidade)\b/i },
-  { key: 'marketing', rx: /\b(marketing|an[uú]ncio|instagram|meta ads|google ads|panfleto|banner|placa)\b/i }
+  { key: 'cerveja_lazer', scope: 'pessoal', rx: /\b(cerveja|heineken|brahma|skol|antarctica|stella|corona|amstel|chopp|chope|bebida|barzinho|resenha|lazer|cinema|ingresso|show|festa)\b/i },
+  { key: 'shopping', scope: 'pessoal', rx: /\b(shopping|roupa|camisa|cal[cç]a|t[eê]nis|sapato|presente|perfume|renner|riachuelo|cea|c&a|zara|nike|adidas|loja)\b/i },
+  { key: 'mercado', scope: 'pessoal', rx: /\b(mercado|supermercado|feira|hortifruti|a[cç]ougue|guanabara|mundial|carrefour|extra|prezunic|compras do m[eê]s)\b/i },
+  { key: 'restaurante', scope: 'pessoal', rx: /\b(restaurante|ifood|lanche|hamb[uú]rguer|pizza|jantar|almo[cç]o|sushi|churrascaria|delivery)\b/i },
+  { key: 'saude', scope: 'pessoal', rx: /\b(farm[aá]cia|rem[eé]dio|drogaria|pacheco|raia|consulta|exame|m[eé]dico|dentista)\b/i },
+  { key: 'casa', scope: 'pessoal', rx: /\b(casa|condom[ií]nio|luz de casa|internet de casa|m[oó]vel|eletro)\b/i },
+  { key: 'combustivel', scope: 'pessoal', rx: /\b(gasolina|combust[ií]vel|etanol|posto|ipiranga|shell|br|uber|99|ped[aá]gio|estacionamento)\b/i },
+  { key: 'fornecedores', scope: 'loja', rx: /\b(mercadoria|estoque|farinha|trigo|ovos|acucar|açúcar|fornecedor|fornecedores|atacad[aã]o|assa[ií]|makro|distribuidora|latic[ií]nios|fribal|ambev)\b/i },
+  { key: 'embalagens', scope: 'loja', rx: /\b(embalagem|embalagens|sacola|sacolas|papel|descart[aá]ve|bobina)\b/i },
+  { key: 'insumos', scope: 'loja', rx: /\b(insumo|insumos|fermento|manteiga|g[aá]s|padaria)\b/i },
+  { key: 'equipamentos', scope: 'loja', rx: /\b(equipamento|equipamentos|forno|freezer|geladeira|balc[aã]o|maquina|máquina|manuten[cç][aã]o|conserto|reparo|pe[cç]a)\b/i },
+  { key: 'servicos', scope: 'loja', rx: /\b(imposto|impostos|taxa|das|simples|alvar[aá]|contador|tarifa|anuidade|sistema|internet|marketing|an[uú]ncio)\b/i }
 ]
 
 const OUTFLOW_CAT_RULES = [
@@ -91,10 +96,14 @@ export function parseNaturalFinanceText(rawText, configuredCards = []) {
         if (brandHit) cardName = brandHit.name
       }
 
-      // Identifica categoria
-      let category = 'mercadoria'
+      // Identifica categoria e escopo (loja vs pessoal)
+      let category = 'outros'
+      let scope = /\b(pessoal|minha|meu|casa|shopping|cerveja|mercado)\b/i.test(text) ? 'pessoal' : 'loja'
       const catHit = CREDIT_CAT_RULES.find(r => r.rx.test(text))
-      if (catHit) category = catHit.key
+      if (catHit) {
+        category = catHit.key
+        if (catHit.scope === 'pessoal') scope = 'pessoal'
+      }
 
       // Limpa descrição amigável
       let desc = text
@@ -113,6 +122,7 @@ export function parseNaturalFinanceText(rawText, configuredCards = []) {
         kind: 'credit_card',
         cardName,
         category,
+        scope,
         description: desc,
         totalAmount,
         installmentCount,
