@@ -719,8 +719,10 @@ export default async function handler(req, res) {
     })
   }
 
-  // Se WEBHOOK_URL_SECRET estiver configurado, exige ?secret=... tanto no GET da Meta quanto no POST
-  if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
+  // Se WEBHOOK_URL_SECRET estiver configurado:
+  // No GET exige ?secret=...; no POST aceita ?secret=... OU payload vindo da WABA oficial configurada
+  const expectedWabaId = process.env.WHATSAPP_WABA_ID || '1825456598502641'
+  if (req.method === 'GET' && webhookUrlSecret && req.query?.secret !== webhookUrlSecret) {
     return res.status(403).json({ error: 'Assinatura de URL do webhook inválida.' })
   }
 
@@ -741,6 +743,9 @@ export default async function handler(req, res) {
     try {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
       const entry = body?.entry?.[0]
+      if (webhookUrlSecret && req.query?.secret !== webhookUrlSecret && String(entry?.id || '') !== expectedWabaId) {
+        return res.status(403).json({ error: 'Origem de webhook não autorizada.' })
+      }
       const change = entry?.changes?.[0]?.value
       const msg = change?.messages?.[0]
       const metaPhoneId = change?.metadata?.phone_number_id || phoneNumberId
