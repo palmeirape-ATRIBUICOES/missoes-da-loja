@@ -1,8 +1,9 @@
 import { useState, useMemo, useEffect } from 'react'
+import toast, { Toaster } from 'react-hot-toast'
 import { useStore } from '../../hooks/useStore'
 import { useAuth } from '../../hooks/useAuth'
 import { formatCurrency, parseCurrency } from '../../utils/constants'
-import { searchProductImages } from '../../utils/productImageSearch'
+import { searchProductImages, compressImageFileToDataUrl } from '../../utils/productImageSearch'
 import { printLabels } from '../../services/printer'
 import { Html5QrcodeScanner, Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode'
 
@@ -82,17 +83,51 @@ export default function Products({ onBack }) {
     return Array.from(set).sort()
   }
 
-  // Resilient Multi-Proxy Google Image Search (DuckDuckGo Backend)
+  // Resilient Server-Side Product Image Search
   const [searchingImages, setSearchingImages] = useState(false)
   const [imageResults, setImageResults] = useState([])
   const [showImageSearchModal, setShowImageSearchModal] = useState(false)
   const [imageSearchQuery, setImageSearchQuery] = useState('')
+  const [autoSuggestions, setAutoSuggestions] = useState([])
+  const [autoSuggestLoading, setAutoSuggestLoading] = useState(false)
+
+  useEffect(() => {
+    if (!showForm) {
+      setAutoSuggestions([])
+      return
+    }
+    const term = String(form.name || '').trim()
+    if (term.length < 3) {
+      setAutoSuggestions([])
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      setAutoSuggestLoading(true)
+      try {
+        const res = await searchProductImages(term, 8)
+        if (!cancelled) setAutoSuggestions(res)
+      } catch {
+        if (!cancelled) setAutoSuggestions([])
+      } finally {
+        if (!cancelled) setAutoSuggestLoading(false)
+      }
+    }, 450)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [form.name, showForm])
 
   async function handleSearchProductImage(query) {
-    if (!query || !query.trim()) return
-    setImageSearchQuery(query.trim())
+    const cleanQ = String(query || '').trim()
+    setImageSearchQuery(cleanQ)
     setShowImageSearchModal(true)
-    await searchGoogleImages(query.trim())
+    if (cleanQ) {
+      await searchGoogleImages(cleanQ)
+    } else {
+      setImageResults([])
+    }
   }
 
   async function searchGoogleImages(queryText) {
@@ -143,18 +178,15 @@ export default function Products({ onBack }) {
 
   // Removed searchImages function since free public APIs are blocked or unstable
 
-  const handleImageUpload = (e) => {
-    const file = e.target.files[0]
-    if (file) {
-      if (!file.type.startsWith('image/')) {
-        alert('Por favor, selecione um arquivo de imagem válido.')
-        return
-      }
-      const reader = new FileReader()
-      reader.onloadend = () => {
-        setForm(f => ({ ...f, photo: reader.result }))
-      }
-      reader.readAsDataURL(file)
+  const handleImageUpload = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    try {
+      const compressed = await compressImageFileToDataUrl(file, 300, 0.82)
+      setForm(f => ({ ...f, photo: compressed }))
+      toast.success('Foto otimizada e adicionada!')
+    } catch (err) {
+      toast.error(err.message || 'Por favor, selecione um arquivo de imagem válido.')
     }
   }
 
@@ -1004,6 +1036,7 @@ export default function Products({ onBack }) {
 
   return (
     <div className="min-h-screen bg-gray-50">
+      <Toaster position="top-center" />
       <header className="bg-white border-b border-gray-200 px-4 py-3 flex items-center justify-between sticky top-0 z-10">
         <div className="flex items-center gap-3">
           <button onClick={onBack}
@@ -1233,19 +1266,17 @@ export default function Products({ onBack }) {
                 onChange={e => setForm(f => ({ ...f, stock: e.target.value }))} />
             </div>
 
-            {/* Upload de Foto Premium */}
-            <div className="mb-4">
-              <div className="flex justify-between items-center mb-2">
+            {/* Upload e Busca Automática de Foto */}
+            <div className="mb-4 space-y-2.5">
+              <div className="flex justify-between items-center">
                 <label className="text-xs font-bold text-gray-500 uppercase">Foto do Produto</label>
-                {form.name && (
-                  <button
-                    type="button"
-                    onClick={() => handleSearchProductImage(form.name)}
-                    className="text-xs text-brand-600 font-extrabold hover:underline flex items-center gap-1 active:scale-95 transition-all"
-                  >
-                    🔍 Buscar no Google
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => handleSearchProductImage(form.name)}
+                  className="text-xs text-brand-600 font-extrabold hover:underline flex items-center gap-1 active:scale-95 transition-all"
+                >
+                  🔍 Abrir Galeria de Fotos da Internet
+                </button>
               </div>
               {form.photo ? (
                 <div className="relative rounded-2xl border-2 border-dashed border-green-200 bg-green-50/20 p-4 flex flex-col items-center justify-center gap-2 group transition-all">
@@ -1256,33 +1287,77 @@ export default function Products({ onBack }) {
                     ✖
                   </button>
                   <img src={form.photo} alt="Produto" className="h-32 w-auto object-contain rounded-xl shadow-md bg-white p-1" />
-                  <span className="text-xs text-green-700 font-semibold flex items-center gap-1">✨ Foto adicionada com sucesso!</span>
+                  <span className="text-xs text-green-700 font-semibold flex items-center gap-1">✅ Foto pronta para salvar no produto!</span>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {/* Opção A: Upload de Arquivo / Tirar Foto com a Câmera */}
-                  <label className="flex flex-col items-center justify-center p-5 border-2 border-dashed border-gray-300 hover:border-brand-500 rounded-2xl bg-white hover:bg-brand-50/10 cursor-pointer transition-all text-center group active:scale-98">
-                    <span className="text-3xl mb-1 group-hover:animate-bounce">📤</span>
-                    <span className="text-sm font-bold text-gray-700">Tirar Foto ou Enviar</span>
-                    <span className="text-xs text-gray-400 mt-0.5">Câmera do celular ou galeria</span>
-                    <input 
-                      type="file" 
-                      accept="image/*" 
-                      onChange={handleImageUpload} 
-                      className="hidden" 
-                    />
-                  </label>
+                <div className="space-y-3">
+                  {/* Sugestões automáticas instantâneas assim que digita o nome */}
+                  {(autoSuggestLoading || autoSuggestions.length > 0) && (
+                    <div className="p-3 rounded-2xl bg-purple-50/60 border border-purple-100 space-y-2">
+                      <div className="flex items-center justify-between text-[11px] font-extrabold text-purple-700 uppercase">
+                        <span>{autoSuggestLoading ? '⏳ Localizando fotos do produto...' : '✨ Fotos encontradas automaticamente (toque para anexar):'}</span>
+                        {!autoSuggestLoading && (
+                          <button type="button" onClick={() => handleSearchProductImage(form.name)} className="underline">
+                            Ver todas (24+)
+                          </button>
+                        )}
+                      </div>
+                      {autoSuggestions.length > 0 && (
+                        <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
+                          {autoSuggestions.slice(0, 8).map((img, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                setForm(f => ({ ...f, photo: img.url }))
+                                toast.success('Foto anexada ao produto!')
+                              }}
+                              className="aspect-square rounded-xl border border-purple-200 hover:border-purple-600 bg-white p-1 flex items-center justify-center overflow-hidden shadow-2xs active:scale-95 transition-all"
+                            >
+                              <img src={img.thumbnail || img.url} alt="" className="max-h-full max-w-full object-contain" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
-                  {/* Opção B: Inserir Link/URL Direto */}
-                  <div className="flex flex-col justify-center p-4 border border-gray-200 rounded-2xl bg-white gap-2">
-                    <span className="text-xs font-bold text-gray-500">Ou cole o link da foto:</span>
-                    <input 
-                      type="text" 
-                      placeholder="https://exemplo.com/foto.png" 
-                      value={form.photo}
-                      onChange={e => setForm(f => ({ ...f, photo: e.target.value }))}
-                      className="input w-full text-xs" 
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {/* Opção 1: Buscar na Internet */}
+                    <button
+                      type="button"
+                      onClick={() => handleSearchProductImage(form.name)}
+                      className="flex flex-col items-center justify-center p-4 border-2 border-brand-200 hover:border-brand-600 rounded-2xl bg-brand-50/40 hover:bg-brand-50 cursor-pointer transition-all text-center active:scale-98"
+                    >
+                      <span className="text-3xl mb-1">🔍</span>
+                      <span className="text-sm font-extrabold text-brand-700">Buscar Foto Automática</span>
+                      <span className="text-[11px] text-gray-500 mt-0.5">Encontra pela descrição</span>
+                    </button>
+
+                    {/* Opção 2: Upload de Arquivo / Câmera */}
+                    <label className="flex flex-col items-center justify-center p-4 border-2 border-dashed border-gray-300 hover:border-brand-500 rounded-2xl bg-white hover:bg-brand-50/10 cursor-pointer transition-all text-center active:scale-98">
+                      <span className="text-3xl mb-1">📷</span>
+                      <span className="text-sm font-bold text-gray-700">Tirar Foto ou Enviar</span>
+                      <span className="text-[11px] text-gray-400 mt-0.5">Câmera ou galeria</span>
+                      <input 
+                        type="file" 
+                        accept="image/*" 
+                        onChange={handleImageUpload} 
+                        className="hidden" 
+                      />
+                    </label>
+
+                    {/* Opção 3: Link Direto */}
+                    <div className="flex flex-col justify-center p-4 border border-gray-200 rounded-2xl bg-white gap-2">
+                      <span className="text-xs font-bold text-gray-500">Ou cole o link da foto:</span>
+                      <input 
+                        type="text" 
+                        placeholder="https://exemplo.com/foto.jpg" 
+                        value={form.photo}
+                        onChange={e => setForm(f => ({ ...f, photo: e.target.value }))}
+                        className="input w-full text-xs" 
+                      />
+                    </div>
                   </div>
                 </div>
               )}

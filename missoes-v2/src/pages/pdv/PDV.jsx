@@ -1,9 +1,10 @@
 import { useState, useMemo, useRef, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
+import toast, { Toaster } from 'react-hot-toast'
 import { useAuth } from '../../hooks/useAuth'
 import { useStore } from '../../hooks/useStore'
 import { formatCurrency, parseCurrency, nowHuman } from '../../utils/constants'
-import { searchProductImages } from '../../utils/productImageSearch'
+import { searchProductImages, compressImageFileToDataUrl } from '../../utils/productImageSearch'
 import { printReceipt, printCustomerOrderReceipt } from '../../services/printer'
 import Checkout from './Checkout'
 import ShiftClose from './ShiftClose'
@@ -219,19 +220,63 @@ export default function PDV() {
   const [qpIsNewSub, setQpIsNewSub] = useState(false)
   const [qpLoading, setQpLoading] = useState(false)
   const [qpPhoto, setQpPhoto] = useState('')
+  const [qpAutoPhotos, setQpAutoPhotos] = useState([])
+  const [qpAutoSearching, setQpAutoSearching] = useState(false)
   const [searchingImages, setSearchingImages] = useState(false)
   const [imageResults, setImageResults] = useState([])
   const [showImageSearchModal, setShowImageSearchModal] = useState(false)
   const [imageSearchQuery, setImageSearchQuery] = useState('')
 
-  async function handleSearchProductImage(query) {
-    if (!query || !query.trim()) {
-      alert('Por favor, digite o nome do produto primeiro para buscar a foto!')
+  // Auto-sugestão de imagens ao digitar o nome do produto no PDV
+  useEffect(() => {
+    if (!showQuickProduct) {
+      setQpAutoPhotos([])
       return
     }
-    setImageSearchQuery(query.trim())
+    const term = qpName.trim()
+    if (term.length < 3) {
+      setQpAutoPhotos([])
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      setQpAutoSearching(true)
+      try {
+        const hits = await searchProductImages(term, 8)
+        if (!cancelled) setQpAutoPhotos(hits)
+      } catch {
+        if (!cancelled) setQpAutoPhotos([])
+      } finally {
+        if (!cancelled) setQpAutoSearching(false)
+      }
+    }, 450)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [qpName, showQuickProduct])
+
+  async function handleQpFileUpload(e) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    try {
+      const compressed = await compressImageFileToDataUrl(file, 300, 0.82)
+      setQpPhoto(compressed)
+      toast.success('Foto carregada e otimizada!')
+    } catch (err) {
+      toast.error(err.message || 'Erro ao carregar imagem.')
+    }
+  }
+
+  async function handleSearchProductImage(query) {
+    const cleanQ = String(query || '').trim()
+    setImageSearchQuery(cleanQ)
     setShowImageSearchModal(true)
-    await searchGoogleImages(query.trim())
+    if (cleanQ) {
+      await searchGoogleImages(cleanQ)
+    } else {
+      setImageResults([])
+    }
   }
 
   async function searchGoogleImages(queryText) {
@@ -243,6 +288,7 @@ export default function PDV() {
       setImageResults(results)
     } catch (e) {
       console.error('Product image search error:', e)
+      toast.error('Falha de rede ao buscar imagens.')
     } finally {
       setSearchingImages(false)
     }
@@ -317,7 +363,7 @@ export default function PDV() {
   async function handleQuickProductSubmit(e) {
     e.preventDefault()
     if (!qpName.trim() || !qpPrice.trim()) {
-      alert('Nome e Preço são obrigatórios!')
+      toast.error('Nome e Preço são obrigatórios!')
       return
     }
 
@@ -341,16 +387,17 @@ export default function PDV() {
       setQpPrice('')
       setQpCode('')
       setQpPhoto('')
+      setQpAutoPhotos([])
       setQpParentCategory('')
       setQpSubCategory('')
       setQpIsNewParent(false)
       setQpIsNewSub(false)
       setShowQuickProduct(false)
       
-      alert('Produto cadastrado com sucesso!')
+      toast.success('Produto salvo com sucesso no PDV!')
     } catch (err) {
       console.error(err)
-      alert('Erro ao cadastrar produto.')
+      toast.error('Erro ao cadastrar produto: ' + (err.message || ''))
     } finally {
       setQpLoading(false)
     }
@@ -495,6 +542,7 @@ export default function PDV() {
 
   return (
     <div className="h-screen flex flex-col bg-gray-100 select-none overflow-hidden">
+      <Toaster position="top-center" />
       {/* Top Bar */}
       <header className="bg-white border-b border-gray-200 px-4 py-2 flex items-center justify-between shrink-0 no-print"
         style={{ minHeight: 56 }}>
@@ -805,7 +853,7 @@ export default function PDV() {
       {/* Quick Product Modal */}
       {showQuickProduct && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white rounded-3xl shadow-elevated border border-gray-100 max-w-md w-full p-6 space-y-4 animate-slide-up">
+          <div className="bg-white rounded-3xl shadow-elevated border border-gray-100 max-w-md w-full p-6 space-y-4 animate-slide-up max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
               <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">📦 Cadastro Rápido</h3>
               <button onClick={() => setShowQuickProduct(false)}
@@ -939,49 +987,84 @@ export default function PDV() {
                   </div>
                 )}
               </div>
-              {/* Photo Input & Preview */}
-              <div className="space-y-1">
+              {/* Photo Input & Preview + Instant Suggestions */}
+              <div className="space-y-2">
                 <div className="flex justify-between items-center">
                   <label className="text-xs font-bold text-gray-500 uppercase">Foto do Produto</label>
-                  {qpName && (
-                    <button
-                      type="button"
-                      onClick={() => handleSearchProductImage(qpName)}
-                      className="text-xs text-brand-600 font-extrabold hover:underline flex items-center gap-1 active:scale-95 transition-all"
-                    >
-                      🔍 Buscar no Google
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleSearchProductImage(qpName)}
+                    className="text-xs text-brand-600 font-extrabold hover:underline flex items-center gap-1 active:scale-95 transition-all"
+                  >
+                    🔍 Ver Mais Fotos
+                  </button>
                 </div>
 
                 {qpPhoto ? (
-                  <div className="relative rounded-2xl border border-green-200 bg-green-50/20 p-3 flex flex-col items-center justify-center gap-1.5 group transition-all">
+                  <div className="relative rounded-2xl border border-green-200 bg-green-50/30 p-3 flex flex-col items-center justify-center gap-1.5 group transition-all">
                     <button 
                       type="button"
                       onClick={() => setQpPhoto('')} 
-                      className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-red-100 text-red-600 hover:bg-red-200 flex items-center justify-center font-bold transition-all shadow-sm text-xs">
+                      className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-red-100 text-red-600 hover:bg-red-200 flex items-center justify-center font-bold transition-all shadow-sm text-xs">
                       ✕
                     </button>
-                    <img src={qpPhoto} alt="Produto" className="h-20 w-auto object-contain rounded-lg shadow-sm bg-white p-0.5" />
-                    <span className="text-[10px] text-green-700 font-semibold flex items-center gap-1">✨ Foto adicionada!</span>
+                    <img src={qpPhoto} alt="Produto" className="h-24 w-auto object-contain rounded-lg shadow-sm bg-white p-1" />
+                    <span className="text-[11px] text-green-700 font-bold flex items-center gap-1">✅ Foto pronta para salvar no produto!</span>
                   </div>
                 ) : (
-                  <div className="flex gap-2">
-                    <input 
-                      type="text" 
-                      placeholder="Cole o link da foto..." 
-                      value={qpPhoto}
-                      onChange={e => setQpPhoto(e.target.value)}
-                      className="input text-xs h-11 min-h-0 bg-white flex-1" 
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleSearchProductImage(qpName)}
-                      className="btn btn-primary px-3.5 h-11 min-h-0 text-xs font-bold rounded-xl shrink-0 flex items-center gap-1 bg-gradient-to-r from-brand-600 to-brand-700 text-white shadow-sm active:scale-95 transition-all"
-                      title="Buscar foto no Google"
-                    >
-                      🔍 Buscar
-                    </button>
+                  <div className="space-y-2">
+                    {/* Sugestões automáticas instantâneas assim que digita o nome */}
+                    {(qpAutoSearching || qpAutoPhotos.length > 0) && (
+                      <div className="p-2.5 rounded-2xl bg-purple-50/60 border border-purple-100 space-y-1.5">
+                        <div className="flex items-center justify-between text-[10px] font-extrabold text-purple-700 uppercase">
+                          <span>{qpAutoSearching ? '⏳ Localizando fotos do produto...' : '✨ Toque em uma foto para usar:'}</span>
+                          {!qpAutoSearching && (
+                            <button
+                              type="button"
+                              onClick={() => handleSearchProductImage(qpName)}
+                              className="underline"
+                            >
+                              + Mais opções
+                            </button>
+                          )}
+                        </div>
+                        {qpAutoPhotos.length > 0 && (
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {qpAutoPhotos.slice(0, 8).map((img, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => {
+                                  setQpPhoto(img.url)
+                                  toast.success('Foto anexada ao produto!')
+                                }}
+                                className="aspect-square rounded-xl border border-purple-200 hover:border-purple-600 bg-white p-1 flex items-center justify-center overflow-hidden shadow-2xs active:scale-95 transition-all"
+                              >
+                                <img
+                                  src={img.thumbnail || img.url}
+                                  alt=""
+                                  className="max-h-full max-w-full object-contain"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSearchProductImage(qpName)}
+                        className="btn btn-primary px-3.5 h-11 min-h-0 text-xs font-bold rounded-xl flex-1 flex items-center justify-center gap-1.5 bg-gradient-to-r from-brand-600 to-brand-700 text-white shadow-sm active:scale-95 transition-all"
+                      >
+                        🔍 Buscar Imagem do Produto
+                      </button>
+                      <label className="btn bg-slate-100 hover:bg-slate-200 text-slate-700 px-3.5 h-11 min-h-0 text-xs font-bold rounded-xl shrink-0 flex items-center justify-center gap-1 cursor-pointer active:scale-95">
+                        📷 Foto
+                        <input type="file" accept="image/*" onChange={handleQpFileUpload} className="hidden" />
+                      </label>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1001,13 +1084,13 @@ export default function PDV() {
         </div>
       )}
 
-      {/* Google Image Search Modal */}
+      {/* Google Image Search Modal (z-[80] para ficar sempre acima do Cadastro Rápido) */}
       {showImageSearchModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in">
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-[80] flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl shadow-elevated border border-gray-100 max-w-lg w-full p-6 space-y-4 animate-slide-up flex flex-col max-h-[90vh]">
             <div className="flex items-center justify-between border-b border-gray-100 pb-3 shrink-0">
-              <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">🔍 Imagens do Google (PNG sem Fundo)</h3>
-              <button onClick={() => setShowImageSearchModal(false)}
+              <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">🔍 Buscar Foto do Produto</h3>
+              <button type="button" onClick={() => setShowImageSearchModal(false)}
                 className="w-8 h-8 rounded-full bg-gray-100 flex items-center justify-center font-bold text-gray-500 active:scale-90 text-sm">
                 ✕
               </button>
@@ -1055,6 +1138,7 @@ export default function PDV() {
                       onClick={() => {
                         setQpPhoto(item.url)
                         setShowImageSearchModal(false)
+                        toast.success('Foto selecionada! Clique em Cadastrar para salvar.')
                       }}
                       className="group relative border border-gray-200 hover:border-brand-500 rounded-xl overflow-hidden bg-white p-1 hover:shadow-md transition-all active:scale-95 flex flex-col items-center justify-center gap-1 aspect-square"
                     >
