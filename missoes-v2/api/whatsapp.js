@@ -92,11 +92,23 @@ export function formatBRL(val) {
   return (Number(val) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
 }
 
+// ---------- Vínculo Estrito Obrigatório de Números por Unidade ----------
+export const HARD_LOCKED_PHONE_STORES = [
+  { phone: '5521964396596', label: '(21) 96439-6596', storeId: 'loja_bogados' },
+  { phone: '5521964422488', label: '(21) 96442-2488', storeId: 'loja_principal' }
+]
+
 // ---------- Normalização de Telefone Brasileiro (com e sem 9º dígito) ----------
 export function normalizeBrPhoneVariants(rawPhone) {
-  const digits = String(rawPhone || '').replace(/\D/g, '')
+  let digits = String(rawPhone || '').replace(/\D/g, '')
   if (!digits) return []
   const variants = new Set([digits])
+
+  // Se vier apenas número local de 8 ou 9 dígitos sem DDD, assume DDD 21 (RJ)
+  if (digits.length === 8 || digits.length === 9) {
+    digits = '21' + digits
+    variants.add(digits)
+  }
 
   const withDdi = (digits.length === 10 || digits.length === 11) ? ('55' + digits) : digits
   variants.add(withDdi)
@@ -116,10 +128,41 @@ export function normalizeBrPhoneVariants(rawPhone) {
   return Array.from(variants)
 }
 
+export function findHardLockedStore(senderPhone) {
+  const senderVariants = new Set(normalizeBrPhoneVariants(senderPhone))
+  if (senderVariants.size === 0) return null
+  for (const rule of HARD_LOCKED_PHONE_STORES) {
+    const ruleVariants = normalizeBrPhoneVariants(rule.phone)
+    if (ruleVariants.some(v => senderVariants.has(v))) {
+      return rule.storeId
+    }
+  }
+  return null
+}
+
+export function detectForbiddenCrossStoreMention(rawText, lockedStoreId) {
+  if (!lockedStoreId || !rawText) return null
+  const ascii = String(rawText).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  if (lockedStoreId === 'loja_bogados') {
+    if (/\b(mana\s+de\s+deus|(?:na|da|no|do|pra|para|pela|loja|unidade|perfil)\s+mana)\b/i.test(ascii)) {
+      return 'loja_principal'
+    }
+  } else if (lockedStoreId === 'loja_principal') {
+    if (/\bbogados\b/i.test(ascii)) {
+      return 'loja_bogados'
+    }
+  }
+  return null
+}
+
 export function resolveAuthorizedSender(senderPhone, authorizedEnv = '', defaultStoreEnv = 'loja_principal') {
+  const fallbackStore = STORE_INFO[defaultStoreEnv] ? defaultStoreEnv : 'loja_principal'
+  const hardLock = findHardLockedStore(senderPhone)
   const trimmedEnv = String(authorizedEnv || '').trim()
+
   if (trimmedEnv === '*') {
-    return { allowed: true, defaultStoreId: STORE_INFO[defaultStoreEnv] ? defaultStoreEnv : 'loja_principal' }
+    const chosen = hardLock || fallbackStore
+    return { allowed: true, defaultStoreId: chosen, lockedStoreId: hardLock || null }
   }
 
   const rawEntries = trimmedEnv
@@ -128,7 +171,7 @@ export function resolveAuthorizedSender(senderPhone, authorizedEnv = '', default
     .filter(Boolean)
 
   if (rawEntries.length === 0) {
-    return { allowed: false, reason: 'NO_AUTHORIZED_PHONES_CONFIGURED', defaultStoreId: defaultStoreEnv }
+    return { allowed: false, reason: 'NO_AUTHORIZED_PHONES_CONFIGURED', defaultStoreId: fallbackStore, lockedStoreId: null }
   }
 
   const senderVariants = new Set(normalizeBrPhoneVariants(senderPhone))
@@ -136,12 +179,14 @@ export function resolveAuthorizedSender(senderPhone, authorizedEnv = '', default
     const [phonePart, storePart] = entry.split(':').map(s => s.trim())
     const entryVariants = normalizeBrPhoneVariants(phonePart)
     if (entryVariants.some(v => senderVariants.has(v))) {
-      const storeId = STORE_INFO[storePart] ? storePart : (STORE_INFO[defaultStoreEnv] ? defaultStoreEnv : 'loja_principal')
-      return { allowed: true, defaultStoreId: storeId }
+      const explicitStore = STORE_INFO[storePart] ? storePart : null
+      const finalStore = hardLock || explicitStore || fallbackStore
+      const lockedStoreId = hardLock || explicitStore || null
+      return { allowed: true, defaultStoreId: finalStore, lockedStoreId }
     }
   }
 
-  return { allowed: false, reason: 'SENDER_NOT_IN_ALLOWLIST', defaultStoreId: defaultStoreEnv }
+  return { allowed: false, reason: 'SENDER_NOT_IN_ALLOWLIST', defaultStoreId: fallbackStore, lockedStoreId: null }
 }
 
 // ---------- Conversores Firestore REST JSON <-> Objeto JS ----------
@@ -512,23 +557,27 @@ async function callGeminiJson({ systemInstruction, userParts, geminiApiKey, temp
 }
 
 // ---------- 1) Interpretador Principal (Áudio, Texto e Foto de Cupom/Boleto) ----------
-async function interpretWithGemini({ textInput, mediaBase64, mediaMimeType, mediaKind, defaultStoreId, configuredCardsByStore, geminiApiKey }) {
+async function interpretWithGemini({ textInput, mediaBase64, mediaMimeType, mediaKind, defaultStoreId, lockedStoreId = null, configuredCardsByStore, geminiApiKey }) {
   const { dateISO, monthISO } = getBrazilNowParts()
   const tomorrowISO = shiftDateISO(dateISO, 1)
-  const defaultStoreName = STORE_INFO[defaultStoreId]?.shortName || 'Maná de Deus'
+  const effectiveStoreId = lockedStoreId || defaultStoreId || 'loja_principal'
+  const defaultStoreName = STORE_INFO[effectiveStoreId]?.shortName || 'Maná de Deus'
 
   const cardsContext = Object.entries(configuredCardsByStore || {})
     .map(([sid, cards]) => `${STORE_INFO[sid]?.shortName || sid}: ${(cards || []).map(c => `${c.name}${c.closingDay ? ` (fecha dia ${c.closingDay})` : ''}`).join(', ') || 'Cartão Principal, Nubank, Itaú'}`)
     .join(' | ')
 
-  const systemInstruction = `Você é o Assessor Financeiro Pessoal e Empresarial do sistema "Missões da Loja".
-Hoje no Brasil é ${dateISO} (amanhã é ${tomorrowISO}, mês atual ${monthISO}).
-A loja padrão é "${defaultStoreId}" (${defaultStoreName}).
-
+  const storeRulesBlock = lockedStoreId
+    ? `BLOQUEIO ESTRITO DE PERFIL ATIVO: Este número opera EXCLUSIVAMENTE na unidade "${lockedStoreId}" (${defaultStoreName}). Todo "targetStoreId" e todo "storeId" em "actions" DEVE ser "${lockedStoreId}".`
+    : `A loja padrão é "${effectiveStoreId}" (${defaultStoreName}).
 Lojas ("storeId"):
 - "loja_principal" -> Maná, Maná de Deus, Padaria, Matriz (ou padrão quando não citar outra loja)
 - "loja_bogados" -> Bogados
-- "loja_bar" -> Bar
+- "loja_bar" -> Bar`
+
+  const systemInstruction = `Você é o Assessor Financeiro Pessoal e Empresarial do sistema "Missões da Loja".
+Hoje no Brasil é ${dateISO} (amanhã é ${tomorrowISO}, mês atual ${monthISO}).
+${storeRulesBlock}
 
 Cartões cadastrados: ${cardsContext}
 
@@ -540,7 +589,7 @@ Analise o texto, áudio ou FOTO (cupom fiscal, nota de mercado/shopping, comprov
 {
   "transcription": "transcrição fiel do áudio, texto ou resumo do que leu na foto",
   "intent": "launch" | "query" | "set_budget" | "add_bill" | "pay_bill" | "list_bills" | "undo" | "summary" | "help" | "unknown",
-  "targetStoreId": "loja_principal" | "loja_bogados" | "loja_bar",
+  "targetStoreId": "${effectiveStoreId}",
   "querySpec": {
     "question": "pergunta original do usuário (se intent='query')",
     "searchTerms": ["cerveja", "heineken", "chopp"],
@@ -562,7 +611,7 @@ Analise o texto, áudio ou FOTO (cupom fiscal, nota de mercado/shopping, comprov
   "actions": [
     {
       "kind": "credit_card",
-      "storeId": "loja_principal" | "loja_bogados" | "loja_bar",
+      "storeId": "${effectiveStoreId}",
       "cardName": "Cartão Principal",
       "category": "cerveja_lazer",
       "scope": "pessoal" | "loja",
@@ -575,7 +624,7 @@ Analise o texto, áudio ou FOTO (cupom fiscal, nota de mercado/shopping, comprov
     },
     {
       "kind": "cash_inflow",
-      "storeId": "loja_principal",
+      "storeId": "${effectiveStoreId}",
       "channel": "pix" | "dinheiro" | "debito" | "credito" | "voucher" | "extra",
       "amount": 1200.00,
       "name": "",
@@ -584,7 +633,7 @@ Analise o texto, áudio ou FOTO (cupom fiscal, nota de mercado/shopping, comprov
     },
     {
       "kind": "cash_outflow",
-      "storeId": "loja_principal",
+      "storeId": "${effectiveStoreId}",
       "category": "passagem" | "boletos" | "depositos" | "fornecedores" | "insumos" | "manutencao" | "impostos" | "outros",
       "name": "Fornecedor",
       "amount": 200.00,
@@ -724,7 +773,7 @@ Regras para montar "reply":
 }
 
 // ---------- 3) Execução de Lançamentos + Checagem Automática de Meta ("Assessor no Pé") ----------
-async function executeFinancialActions(actions, defaultStoreId, senderLabel, transcription, idToken, configuredCardsByStore) {
+async function executeFinancialActions(actions, defaultStoreId, senderLabel, transcription, idToken, configuredCardsByStore, lockedStoreId = null) {
   const { dateISO, humanBR } = getBrazilNowParts()
   const receipts = []
   const budgetWarnings = []
@@ -732,7 +781,9 @@ async function executeFinancialActions(actions, defaultStoreId, senderLabel, tra
   const dayMutationsByKey = new Map()
 
   for (const act of (actions || [])) {
-    const storeId = STORE_INFO[act.storeId] ? act.storeId : defaultStoreId
+    const storeId = (lockedStoreId && STORE_INFO[lockedStoreId])
+      ? lockedStoreId
+      : (STORE_INFO[act.storeId] ? act.storeId : defaultStoreId)
     const storeName = STORE_INFO[storeId].shortName
 
     if (act.kind === 'credit_card') {
@@ -1068,10 +1119,11 @@ async function handleSetBudget(budgetSpec, storeId, idToken) {
 }
 
 // ---------- 5) Desfazer Último Lançamento ----------
-async function undoLastSenderLaunch(senderLabel, idToken) {
+async function undoLastSenderLaunch(senderLabel, idToken, lockedStoreId = null) {
   const { humanBR } = getBrazilNowParts()
   const allLogs = []
-  for (const sid of Object.keys(STORE_INFO)) {
+  const allowedStores = (lockedStoreId && STORE_INFO[lockedStoreId]) ? [lockedStoreId] : Object.keys(STORE_INFO)
+  for (const sid of allowedStores) {
     const docs = await fsListCollection(`stores/${sid}/state/whatsapp_logs/items`, idToken, 60)
     docs.forEach(d => allLogs.push({ ...d, _sid: sid }))
   }
@@ -1083,6 +1135,7 @@ async function undoLastSenderLaunch(senderLabel, idToken) {
   if (!target) return null
 
   for (const rec of target.undoRecords) {
+    if (lockedStoreId && rec.storeId && rec.storeId !== lockedStoreId) continue
     if (rec.type === 'credit_card' && Array.isArray(rec.itemIds)) {
       for (const id of rec.itemIds) {
         await fsDeleteDoc(`stores/${rec.storeId}/state/finance_credit_expenses/items/${id}`, idToken)
@@ -1172,7 +1225,7 @@ async function buildStoreSummaryReply(storeId, idToken) {
   ].filter(Boolean).join('\n')
 }
 
-// ---------- 7) Cron Diário Matinal (08:00 BRT) para Alertar Boletos Vencendo Hoje ----------
+// ---------- 7) Cron Diário Matinal (08:00 BRT) para Alertar Boletos Vencendo Hoje (Isolado por Unidade) ----------
 async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedPhones }) {
   const telegramToken = process.env.TELEGRAM_BOT_TOKEN || ''
   const hasQr = Boolean((process.env.GREEN_ID_INSTANCE && process.env.GREEN_API_TOKEN) || (process.env.ZAPI_INSTANCE_ID && process.env.ZAPI_TOKEN))
@@ -1181,8 +1234,10 @@ async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedP
   const tomorrowISO = shiftDateISO(dateISO, 1)
   const idToken = await getFirebaseAnonToken()
 
-  const alertLines = []
+  const alertsByStore = {}
+  let totalAlerts = 0
   for (const [sid, info] of Object.entries(STORE_INFO)) {
+    const storeLines = []
     const [bills, cards, creds] = await Promise.all([
       fsListCollection(`stores/${sid}/state/finance_bills/items`, idToken, 150),
       fsListCollection(`stores/${sid}/state/finance_credit_cards/items`, idToken, 50),
@@ -1193,11 +1248,11 @@ async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedP
       .filter(b => (!b.storeId || b.storeId === sid) && b.status !== 'paid')
       .forEach(b => {
         if (b.dueDate === dateISO) {
-          alertLines.push(`🔔 *HOJE VENCE (${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
+          storeLines.push(`🔔 *HOJE VENCE (${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
         } else if (b.dueDate < dateISO) {
-          alertLines.push(`🚨 *VENCIDO (${formatDateBRShort(b.dueDate)} - ${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
+          storeLines.push(`🚨 *VENCIDO (${formatDateBRShort(b.dueDate)} - ${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
         } else if (b.dueDate === tomorrowISO) {
-          alertLines.push(`⏳ *Vence Amanhã (${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
+          storeLines.push(`⏳ *Vence Amanhã (${info.shortName}):* ${b.title} — *${formatBRL(b.amount)}*`)
         }
       })
 
@@ -1207,45 +1262,60 @@ async function runDailyMorningAlerts({ phoneNumberId, whatsappToken, authorizedP
           .filter(c => c.invoiceMonth === monthISO && c.status !== 'paid' && c.cardName === card.name)
           .reduce((s, c) => s + (Number(c.amount) || 0), 0)
         if (openSum > 0) {
-          alertLines.push(`💳 *HOJE VENCE FATURA (${card.name}):* *${formatBRL(openSum)}* em aberto`)
+          storeLines.push(`💳 *HOJE VENCE FATURA (${card.name} - ${info.shortName}):* *${formatBRL(openSum)}* em aberto`)
         }
       }
     })
+
+    alertsByStore[sid] = storeLines
+    totalAlerts += storeLines.length
   }
 
-  if (alertLines.length === 0) return { sent: 0, alerts: 0 }
+  if (totalAlerts === 0) return { sent: 0, alerts: 0 }
 
-  const phones = String(authorizedPhones || '')
-    .split(/[,;\n]+/)
-    .map(s => s.split(':')[0].replace(/\D/g, ''))
-    .filter(p => p.length >= 10)
-
-  const msgText = [
-    `☀️ *Bom dia! Alerta de Vencimentos (${formatDateBRShort(dateISO)})*`,
+  const buildMorningMessage = (lines, storeShort) => [
+    `☀️ *Bom dia! Alerta de Vencimentos — ${storeShort} (${formatDateBRShort(dateISO)})*`,
     '',
-    ...alertLines,
+    ...lines,
     '',
     '💡 _Abra o app ou responda "já paguei o boleto X" quando quitar._'
   ].join('\n')
 
   let sentCount = 0
-  // Envia para todos os chats pareados no Telegram (100% nuvem, sem depender de celular!)
+  // Envia para chats pareados no Telegram respeitando estritamente a unidade de cada chat
   if (telegramToken) {
-    const tgAuthDoc = await fsGetDoc('stores/loja_principal/meta/telegram_auth_chats', idToken)
-    const tgChats = Array.isArray(tgAuthDoc?.chatIds) ? tgAuthDoc.chatIds : []
-    for (const cid of tgChats) {
-      await sendTelegramMessage(cid, msgText, telegramToken)
-      sentCount++
+    for (const sid of ['loja_principal', 'loja_bogados']) {
+      const lines = alertsByStore[sid] || []
+      if (lines.length === 0) continue
+      const tgAuthDoc = await fsGetDoc(`stores/${sid}/meta/telegram_auth_chats`, idToken)
+      const tgChats = Array.isArray(tgAuthDoc?.chatIds) ? tgAuthDoc.chatIds : []
+      const msgText = buildMorningMessage(lines, STORE_INFO[sid].shortName)
+      for (const cid of tgChats) {
+        await sendTelegramMessage(cid, msgText, telegramToken)
+        sentCount++
+      }
     }
   }
 
-  for (const ph of phones) {
-    const dest = ph.startsWith('55') ? ph : `55${ph}`
-    await sendWhatsAppReply(dest, msgText, phoneNumberId, whatsappToken)
+  const rawPhones = String(authorizedPhones || '')
+    .split(/[,;\n]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+
+  for (const entry of rawPhones) {
+    const rawDigits = entry.split(':')[0].replace(/\D/g, '')
+    if (rawDigits.length < 8) continue
+    const resolved = resolveAuthorizedSender(rawDigits, authorizedPhones, 'loja_principal')
+    const targetSid = resolved.lockedStoreId || resolved.defaultStoreId || 'loja_principal'
+    const lines = alertsByStore[targetSid] || []
+    if (lines.length === 0) continue
+    const normalizedDigits = (rawDigits.length === 8 || rawDigits.length === 9) ? `5521${rawDigits}` : (rawDigits.startsWith('55') ? rawDigits : `55${rawDigits}`)
+    const msgText = buildMorningMessage(lines, STORE_INFO[targetSid]?.shortName || 'Unidade')
+    await sendWhatsAppReply(normalizedDigits, msgText, phoneNumberId, whatsappToken)
     sentCount++
   }
 
-  return { sent: sentCount, alerts: alertLines.length }
+  return { sent: sentCount, alerts: totalAlerts }
 }
 
 // ---------- Handler Principal Vercel Serverless ----------
@@ -1286,7 +1356,7 @@ export default async function handler(req, res) {
     const hasTelegram = Boolean(process.env.TELEGRAM_BOT_TOKEN)
     return res.status(200).json({
       ok: true,
-      version: 'v5.4-telegram-siri',
+      version: 'v5.6-store-lock',
       service: 'missoes-whatsapp-cloud-webhook',
       checks: {
         hasGeminiKey: Boolean(geminiApiKey),
@@ -1298,7 +1368,11 @@ export default async function handler(req, res) {
         hasVerifyToken: Boolean(verifyToken),
         hasWebhookSecret: Boolean(webhookUrlSecret),
         authorizedPhonesCount: authCount,
-        defaultStoreId: defaultStoreEnv
+        defaultStoreId: defaultStoreEnv,
+        storeLocks: {
+          '964396596': 'loja_bogados',
+          '964422488': 'loja_principal'
+        }
       }
     })
   }
@@ -1338,6 +1412,7 @@ export default async function handler(req, res) {
       let metaMediaId = ''
       let metaPhoneId = phoneNumberId
       let preAuthorized = false
+      let preAuthorizedStoreLock = null
 
       // S) Comando direto da Siri no iPhone (Atalhos / Shortcuts -> Responde em voz na Siri E envia cópia pro Telegram!)
       if (isSiriRequest) {
@@ -1345,7 +1420,10 @@ export default async function handler(req, res) {
           return res.status(403).json({ ok: false, speech: 'Chave secreta inválida no atalho da Siri.' })
         }
         preAuthorized = true
-        senderPhone = 'Siri-iPhone'
+        preAuthorizedStoreLock = (body?.storeLock === 'loja_bogados' || req.query?.k === 'bogados2026')
+          ? 'loja_bogados'
+          : 'loja_principal'
+        senderPhone = preAuthorizedStoreLock === 'loja_bogados' ? 'Siri-Bogados' : 'Siri-iPhone'
         replyTarget = 'siri:only'
         msgId = 'siri_' + Date.now()
         if (body?.audioBase64) {
@@ -1372,43 +1450,65 @@ export default async function handler(req, res) {
         const chatId = String(tgMsg.chat.id)
         const rawTxt = String(tgMsg.text || tgMsg.caption || '').trim()
         const tokTemp = await getFirebaseAnonToken()
-        const tgAuthDoc = await fsGetDoc('stores/loja_principal/meta/telegram_auth_chats', tokTemp)
-        const pairedChats = Array.isArray(tgAuthDoc?.chatIds) ? tgAuthDoc.chatIds.map(String) : []
+        const [tgManaDoc, tgBogadosDoc] = await Promise.all([
+          fsGetDoc('stores/loja_principal/meta/telegram_auth_chats', tokTemp),
+          fsGetDoc('stores/loja_bogados/meta/telegram_auth_chats', tokTemp)
+        ])
+        const pairedManaChats = Array.isArray(tgManaDoc?.chatIds) ? tgManaDoc.chatIds.map(String) : []
+        const pairedBogadosChats = Array.isArray(tgBogadosDoc?.chatIds) ? tgBogadosDoc.chatIds.map(String) : []
         const envChats = String(process.env.TELEGRAM_ALLOWED_CHATS || '').split(/[,;\s]+/).filter(Boolean)
 
-        const isPaired = pairedChats.includes(chatId) || envChats.includes(chatId)
-        const activationPass = process.env.TELEGRAM_PAIR_CODE || 'mana2026'
+        const isPairedBogados = pairedBogadosChats.includes(chatId)
+        const isPairedMana = pairedManaChats.includes(chatId) || envChats.includes(chatId)
+        const isPaired = isPairedMana || isPairedBogados
+        const activationPassMana = process.env.TELEGRAM_PAIR_CODE || 'mana2026'
+        const activationPassBogados = 'bogados2026'
 
-        // Pareamento instantâneo digitando /start mana2026 ou apenas mana2026
-        if (!isPaired) {
-          if (rawTxt.toLowerCase().includes(activationPass.toLowerCase())) {
-            const nextChats = Array.from(new Set([...pairedChats, chatId]))
-            await fsSetDoc('stores/loja_principal/meta/telegram_auth_chats', {
-              chatIds: nextChats,
-              updatedAtMs: Date.now()
-            }, tokTemp)
+        // Pareamento instantâneo digitando mana2026 (Maná) ou bogados2026 (Bogados)
+        if (!isPaired || rawTxt.toLowerCase() === activationPassMana.toLowerCase() || rawTxt.toLowerCase() === activationPassBogados.toLowerCase()) {
+          const wantsBogados = rawTxt.toLowerCase().includes(activationPassBogados)
+          const wantsMana = rawTxt.toLowerCase().includes(activationPassMana.toLowerCase())
+          if (wantsBogados || wantsMana) {
+            const targetSid = wantsBogados ? 'loja_bogados' : 'loja_principal'
+            const cleanMana = pairedManaChats.filter(id => id !== chatId)
+            const cleanBogados = pairedBogadosChats.filter(id => id !== chatId)
+            if (wantsBogados) cleanBogados.push(chatId)
+            else cleanMana.push(chatId)
+
+            await Promise.all([
+              fsSetDoc('stores/loja_principal/meta/telegram_auth_chats', { chatIds: Array.from(new Set(cleanMana)), updatedAtMs: Date.now() }, tokTemp),
+              fsSetDoc('stores/loja_bogados/meta/telegram_auth_chats', { chatIds: Array.from(new Set(cleanBogados)), updatedAtMs: Date.now() }, tokTemp)
+            ])
             await sendTelegramMessage(
               chatId,
               [
-                '✅ *Assessor Financeiro Conectado ao seu Telegram!*',
+                `✅ *Assessor Conectado — Exclusivo ${STORE_INFO[targetSid].shortName}!*`,
                 '',
-                '🔒 Sua conta foi autenticada e blindada com sucesso (100% na nuvem, sem depender de celular ligado!).',
-                '🎙️ Você já pode mandar *áudios*, *fotos de cupom/boleto*, *lançamentos* ou *perguntas* — e tudo que você falar pela *Siri no iPhone* também vai chegar aqui!'
+                `🔒 Este chat agora faz lançamentos e consultas *somente* no perfil *${STORE_INFO[targetSid].shortName}*.`,
+                '🎙️ Você já pode mandar *áudios*, *fotos de cupom/boleto*, *lançamentos* ou *perguntas*!'
               ].join('\n'),
               telegramToken
             )
-            return res.status(200).json({ status: 'telegram_paired', chatId })
+            return res.status(200).json({ status: 'telegram_paired', chatId, storeId: targetSid })
           }
-          await sendTelegramMessage(
-            chatId,
-            '🔒 *Assessor Privado.*\nPara ativar sua conta pela primeira vez, envie o código de segurança: `mana2026`',
-            telegramToken
-          )
-          return res.status(200).json({ status: 'telegram_unpaired_prompted' })
+          if (!isPaired) {
+            await sendTelegramMessage(
+              chatId,
+              '🔒 *Assessor Privado.*\nEnvie `mana2026` para vincular ao perfil *Maná de Deus* ou `bogados2026` para vincular ao perfil *Bogados*.',
+              telegramToken
+            )
+            return res.status(200).json({ status: 'telegram_unpaired_prompted' })
+          }
         }
 
+        preAuthorizedStoreLock = isPairedBogados ? 'loja_bogados' : 'loja_principal'
+
         if (rawTxt === '/start') {
-          await sendTelegramMessage(chatId, '🤖 *Assessor Online!* Mande um áudio, foto de nota/boleto ou pergunta (ex: "Quanto gastei de cerveja?").', telegramToken)
+          await sendTelegramMessage(
+            chatId,
+            `🤖 *Assessor Online (${STORE_INFO[preAuthorizedStoreLock].shortName})!* Mande um áudio, foto de nota/boleto ou pergunta.`,
+            telegramToken
+          )
           return res.status(200).json({ status: 'telegram_start_ack' })
         }
 
@@ -1552,7 +1652,11 @@ export default async function handler(req, res) {
       }
 
       const authCheck = preAuthorized
-        ? { allowed: true, defaultStoreId: STORE_INFO[defaultStoreEnv] ? defaultStoreEnv : 'loja_principal' }
+        ? {
+            allowed: true,
+            defaultStoreId: preAuthorizedStoreLock || (STORE_INFO[defaultStoreEnv] ? defaultStoreEnv : 'loja_principal'),
+            lockedStoreId: preAuthorizedStoreLock || 'loja_principal'
+          }
         : resolveAuthorizedSender(senderPhone, authorizedPhones, defaultStoreEnv)
       if (!authCheck.allowed) {
         return res.status(200).json({ status: 'unauthorized_sender' })
@@ -1580,9 +1684,10 @@ export default async function handler(req, res) {
       let mediaMimeType = ''
       let mediaKind = ''
       const configuredCardsByStore = {}
+      const storeIdsToLoad = authCheck.lockedStoreId ? [authCheck.lockedStoreId] : Object.keys(STORE_INFO)
 
       const cardsPromise = Promise.all(
-        Object.keys(STORE_INFO).map(async (sid) => {
+        storeIdsToLoad.map(async (sid) => {
           configuredCardsByStore[sid] = await fsListCollection(`stores/${sid}/state/finance_credit_cards/items`, idToken, 50)
         })
       )
@@ -1639,23 +1744,25 @@ export default async function handler(req, res) {
         mediaMimeType,
         mediaKind,
         defaultStoreId: authCheck.defaultStoreId,
+        lockedStoreId: authCheck.lockedStoreId,
         configuredCardsByStore,
         geminiApiKey
       })
 
-      const targetStore = STORE_INFO[parsed?.targetStoreId] ? parsed.targetStoreId : authCheck.defaultStoreId
+      const targetStore = authCheck.lockedStoreId || (STORE_INFO[parsed?.targetStoreId] ? parsed.targetStoreId : authCheck.defaultStoreId)
       const markDone = async () => {
         if (dedupPath) await fsSetDoc(dedupPath, { status: 'done', processedAtMs: Date.now(), sender: senderPhone }, idToken)
       }
 
-      // Helper que responde no canal atual + espelha no Telegram quando acionado pela Siri + devolve texto falado para Siri!
+      // Helper que responde no canal atual + espelha no Telegram da mesma loja quando acionado pela Siri + devolve texto falado para Siri!
       const finishWithReply = async (replyText, jsonMeta = {}) => {
         const waRes = await sendWhatsAppReply(replyTarget, replyText, metaPhoneId, whatsappToken)
         if (isSiriRequest && telegramToken) {
           try {
-            const tgAuthDoc = await fsGetDoc('stores/loja_principal/meta/telegram_auth_chats', idToken)
+            const echoSid = authCheck.lockedStoreId || 'loja_principal'
+            const tgAuthDoc = await fsGetDoc(`stores/${echoSid}/meta/telegram_auth_chats`, idToken)
             const tgChats = Array.isArray(tgAuthDoc?.chatIds) ? tgAuthDoc.chatIds : []
-            const siriEcho = `🎙️ *[Via Siri no iPhone]*\n_"${parsed?.transcription || textInput}"_\n\n${replyText}`
+            const siriEcho = `🎙️ *[Via Siri no iPhone — ${STORE_INFO[echoSid].shortName}]*\n_"${parsed?.transcription || textInput}"_\n\n${replyText}`
             for (const cid of tgChats) {
               await sendTelegramMessage(cid, siriEcho, telegramToken)
             }
@@ -1664,10 +1771,33 @@ export default async function handler(req, res) {
         return res.status(200).json({
           ok: true,
           ...jsonMeta,
+          storeId: targetStore,
           waSent: Boolean(waRes?.ok),
           reply: replyText,
           speech: cleanForSiriSpeech(replyText)
         })
+      }
+
+      // Bloqueio explícito se um número restrito tentar mandar comando citando a outra loja
+      if (authCheck.lockedStoreId && parsed?.intent !== 'help') {
+        const forbiddenStore = detectForbiddenCrossStoreMention(
+          `${textInput || ''} ${parsed?.transcription || ''}`,
+          authCheck.lockedStoreId
+        )
+        if (forbiddenStore) {
+          await markDone()
+          const allowedName = STORE_INFO[authCheck.lockedStoreId]?.shortName || authCheck.lockedStoreId
+          const blockedName = STORE_INFO[forbiddenStore]?.shortName || forbiddenStore
+          return finishWithReply(
+            [
+              `🔒 *Perfil Exclusivo — ${allowedName}*`,
+              '',
+              `Este número está autorizado a fazer lançamentos e consultas *somente* no perfil *${allowedName}*.`,
+              `Nenhuma movimentação foi feita em *${blockedName}*.`
+            ].join('\n'),
+            { status: 'blocked_cross_store', lockedStoreId: authCheck.lockedStoreId, attemptedStoreId: forbiddenStore }
+          )
+        }
       }
 
       if (parsed?.intent === 'help') {
@@ -1700,7 +1830,7 @@ export default async function handler(req, res) {
       }
 
       if (parsed?.intent === 'undo') {
-        const undone = await undoLastSenderLaunch(senderPhone, idToken)
+        const undone = await undoLastSenderLaunch(senderPhone, idToken, authCheck.lockedStoreId)
         await markDone()
         return finishWithReply(
           !undone
@@ -1778,7 +1908,8 @@ export default async function handler(req, res) {
         senderPhone,
         parsed.transcription || textInput,
         idToken,
-        configuredCardsByStore
+        configuredCardsByStore,
+        authCheck.lockedStoreId
       )
       await markDone()
 

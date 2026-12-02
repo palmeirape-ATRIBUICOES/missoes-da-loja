@@ -74,8 +74,8 @@ const ENV_VARS_TEMPLATE = [
   },
   {
     key: 'AUTHORIZED_PHONES',
-    desc: 'Seus números de WhatsApp autorizados a enviar áudios/textos (com DDI 55 + DDD). Pode vincular loja padrão com :loja_bogados.',
-    example: '5521964422488'
+    desc: 'Números autorizados com isolamento estrito por unidade (ex: 964422488 -> Maná | 964396596 -> Bogados).',
+    example: '5521964422488:loja_principal,5521964396596:loja_bogados'
   }
 ]
 
@@ -361,6 +361,14 @@ export default function WhatsAppAssistantPanel() {
               <p className="text-xs sm:text-sm text-emerald-50 mt-1">
                 Envie áudios ou textos no WhatsApp (ou fale direto aqui) para lançar compras no <strong>Cartão de Crédito</strong> e <strong>Receitas/Saídas no Caixa</strong>.
               </p>
+              <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold bg-black/25 px-2.5 py-1 rounded-lg">
+                  🔒 (21) 96442-2488 → Somente Maná de Deus
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold bg-black/25 px-2.5 py-1 rounded-lg">
+                  🔒 (21) 96439-6596 → Somente Bogados
+                </span>
+              </div>
             </div>
           </div>
 
