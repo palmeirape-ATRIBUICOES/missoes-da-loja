@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
 import toast from 'react-hot-toast'
 import { useAuth } from '../hooks/useAuth'
 import { useStore } from '../hooks/useStore'
@@ -65,6 +65,7 @@ export default function CreditCardManager({
   const [invoiceMonth, setInvoiceMonth] = useState(selectedMonth)
   const [notes, setNotes] = useState('')
   const [savingExp, setSavingExp] = useState(false)
+  const cardFormRef = useRef(null)
 
   // Filters
   const [filterScope, setFilterScope] = useState('ALL')
@@ -578,7 +579,16 @@ export default function CreditCardManager({
               )}
             </div>
 
-            <form onSubmit={handleSaveExpense} className="space-y-3.5">
+            <form
+              ref={cardFormRef}
+              onSubmit={handleSaveExpense}
+              onBlur={e => {
+                if (!editingId && !savingExp && !cardFormRef.current?.contains(e.relatedTarget) && parseMoneyInput(amountInput) > 0) {
+                  handleSaveExpense(null)
+                }
+              }}
+              className="space-y-3.5"
+            >
               {/* Card Selector + Add Custom Card */}
               <div>
                 <div className="flex items-center justify-between mb-1">

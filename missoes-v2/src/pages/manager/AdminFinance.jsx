@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import toast, { Toaster } from 'react-hot-toast'
 import { useAuth } from '../../hooks/useAuth'
 import { useStore } from '../../hooks/useStore'
@@ -67,12 +67,22 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
     }
   }
 
-  // ===== TAB 1: DAILY ENTRY STATE =====
+  // ===== TAB 1: DAILY ENTRY STATE (AUTO-SAVE + ZERO INPUT AFTER SAVE) =====
   const existingDayDoc = useMemo(
     () => (financeDaysAll || []).find(d => d.date === selectedDate) || null,
     [financeDaysAll, selectedDate]
   )
 
+  // Acumulado já salvo no dia para cada modalidade
+  const [dayInflows, setDayInflows] = useState({
+    credito: 0,
+    debito: 0,
+    voucher: 0,
+    pix: 0,
+    dinheiro: 0
+  })
+
+  // Campos de digitação (ficam SEMPRE zerados após salvar cada valor!)
   const [inflowInputs, setInflowInputs] = useState({
     credito: '',
     debito: '',
@@ -80,6 +90,8 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
     pix: '',
     dinheiro: ''
   })
+  const [lastAddedByMethod, setLastAddedByMethod] = useState({})
+
   const [extraInflows, setExtraInflows] = useState([])
   const [showExtraInflowForm, setShowExtraInflowForm] = useState(false)
   const [extraInName, setExtraInName] = useState('')
@@ -94,31 +106,93 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
 
   const [dayNotes, setDayNotes] = useState('')
   const [savingDay, setSavingDay] = useState(false)
+  const [autoSaveLabel, setAutoSaveLabel] = useState('')
 
-  // Load selected day's data into form whenever selectedDate or existingDayDoc changes
+  const outflowBoxRef = useRef(null)
+  const extraBoxRef = useRef(null)
+  const payrollBoxRef = useRef(null)
+  const localWriteLockUntilRef = useRef(0)
+
+  const dayStateRef = useRef({
+    date: selectedDate,
+    inflows: { credito: 0, debito: 0, voucher: 0, pix: 0, dinheiro: 0 },
+    extraInflows: [],
+    outflows: [],
+    notes: ''
+  })
+
+  // Load selected day's saved totals when switching dates or receiving remote updates
+  const prevSelectedDateRef = useRef(selectedDate)
   useEffect(() => {
-    if (existingDayDoc) {
-      const inf = existingDayDoc.inflows || {}
-      setInflowInputs({
-        credito: inf.credito ? String(inf.credito) : '',
-        debito: inf.debito ? String(inf.debito) : '',
-        voucher: inf.voucher ? String(inf.voucher) : '',
-        pix: inf.pix ? String(inf.pix) : '',
-        dinheiro: inf.dinheiro ? String(inf.dinheiro) : ''
-      })
-      setExtraInflows(existingDayDoc.extraInflows || [])
-      setOutflows(existingDayDoc.outflows || [])
-      setDayNotes(existingDayDoc.notes || '')
-    } else {
-      setInflowInputs({ credito: '', debito: '', voucher: '', pix: '', dinheiro: '' })
-      setExtraInflows([])
-      setOutflows([])
-      setDayNotes('')
+    const dateChanged = prevSelectedDateRef.current !== selectedDate
+    prevSelectedDateRef.current = selectedDate
+
+    if (!dateChanged && Date.now() < localWriteLockUntilRef.current) {
+      return
     }
-    setOutName('')
-    setOutAmount('')
-    setEditingOutId(null)
+
+    const inf = existingDayDoc?.inflows || {}
+    const cleanInf = {
+      credito: Number(inf.credito) || 0,
+      debito: Number(inf.debito) || 0,
+      voucher: Number(inf.voucher) || 0,
+      pix: Number(inf.pix) || 0,
+      dinheiro: Number(inf.dinheiro) || 0
+    }
+    const cleanExtra = existingDayDoc?.extraInflows || []
+    const cleanOut = existingDayDoc?.outflows || []
+    const cleanNotes = existingDayDoc?.notes || ''
+
+    setDayInflows(cleanInf)
+    setExtraInflows(cleanExtra)
+    setOutflows(cleanOut)
+    setDayNotes(cleanNotes)
+    dayStateRef.current = {
+      date: selectedDate,
+      inflows: cleanInf,
+      extraInflows: cleanExtra,
+      outflows: cleanOut,
+      notes: cleanNotes
+    }
+
+    if (dateChanged) {
+      setInflowInputs({ credito: '', debito: '', voucher: '', pix: '', dinheiro: '' })
+      setLastAddedByMethod({})
+      setOutName('')
+      setOutAmount('')
+      setExtraInName('')
+      setExtraInVal('')
+      setEditingOutId(null)
+      setAutoSaveLabel('')
+    }
   }, [selectedDate, existingDayDoc?.updatedAtMs])
+
+  const persistDaySnapshot = useCallback(async (patch = {}, toastMsg = '') => {
+    const nextState = {
+      date: selectedDate,
+      inflows: patch.inflows ?? dayStateRef.current.inflows,
+      extraInflows: patch.extraInflows ?? dayStateRef.current.extraInflows,
+      outflows: patch.outflows ?? dayStateRef.current.outflows,
+      notes: patch.notes ?? dayStateRef.current.notes
+    }
+    dayStateRef.current = nextState
+    localWriteLockUntilRef.current = Date.now() + 2500
+
+    setSavingDay(true)
+    setAutoSaveLabel('Salvando automaticamente...')
+    try {
+      await saveFinanceDay(nextState)
+      const timeStr = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      setAutoSaveLabel(`Salvo automaticamente às ${timeStr}`)
+      if (toastMsg) toast.success(toastMsg, { duration: 2200 })
+    } catch (err) {
+      console.error('Erro no auto-salvamento diário:', err)
+      setAutoSaveLabel('Erro ao salvar — tente novamente')
+      toast.error('Erro ao salvar automaticamente: ' + (err.message || 'Tente novamente.'))
+    } finally {
+      setSavingDay(false)
+    }
+  }, [selectedDate, saveFinanceDay])
 
   // Historical payment names for smart quick-fill chips
   const suggestedPaymentNames = useMemo(() => {
@@ -134,14 +208,22 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
     return Array.from(namesMap.values()).slice(0, 8)
   }, [financeDaysAll, outCategory])
 
-  // Live daily calculations
-  const parsedInflows = useMemo(() => ({
+  // Live daily calculations (soma o que já está salvo + qualquer valor sendo digitado agora)
+  const typedInflows = useMemo(() => ({
     credito: parseMoneyInput(inflowInputs.credito),
     debito: parseMoneyInput(inflowInputs.debito),
     voucher: parseMoneyInput(inflowInputs.voucher),
     pix: parseMoneyInput(inflowInputs.pix),
     dinheiro: parseMoneyInput(inflowInputs.dinheiro)
   }), [inflowInputs])
+
+  const parsedInflows = useMemo(() => ({
+    credito: Math.round(((dayInflows.credito || 0) + typedInflows.credito) * 100) / 100,
+    debito: Math.round(((dayInflows.debito || 0) + typedInflows.debito) * 100) / 100,
+    voucher: Math.round(((dayInflows.voucher || 0) + typedInflows.voucher) * 100) / 100,
+    pix: Math.round(((dayInflows.pix || 0) + typedInflows.pix) * 100) / 100,
+    dinheiro: Math.round(((dayInflows.dinheiro || 0) + typedInflows.dinheiro) * 100) / 100
+  }), [dayInflows, typedInflows])
 
   const dayExtraInSum = useMemo(
     () => extraInflows.reduce((s, x) => s + (Number(x.amount) || 0), 0),
@@ -172,47 +254,117 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
 
   const dayNetResult = dayTotalInflows - dayTotalOutflows - dayPayrollSum
 
-  function handleAddExtraInflow() {
-    const amt = parseMoneyInput(extraInVal)
-    if (amt <= 0) {
-      toast.error('Informe um valor válido para a entrada avulsa.')
-      return
-    }
-    setExtraInflows(prev => [
-      ...prev,
-      {
-        id: 'in_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
-        name: extraInName.trim() || 'Entrada Avulsa / Suprimento',
-        amount: amt
-      }
-    ])
-    setExtraInName('')
-    setExtraInVal('')
-    setShowExtraInflowForm(false)
+  // Auto-salva uma modalidade de Entrada do Dia, soma ao acumulado do dia e ZERA o campo!
+  const commitInflowField = useCallback((methodKey) => {
+    const rawStr = String(inflowInputs[methodKey] || '').trim()
+    if (!rawStr) return
+    const addedAmt = parseMoneyInput(rawStr)
+    setInflowInputs(prev => ({ ...prev, [methodKey]: '' }))
+    if (addedAmt <= 0) return
+
+    const curInflows = dayStateRef.current.inflows || {}
+    const nextVal = Math.round(((Number(curInflows[methodKey]) || 0) + addedAmt) * 100) / 100
+    const nextInflows = { ...curInflows, [methodKey]: nextVal }
+    const methodLabel = INFLOW_METHODS.find(m => m.key === methodKey)?.label || methodKey
+
+    setDayInflows(nextInflows)
+    setLastAddedByMethod(prev => ({ ...prev, [methodKey]: addedAmt }))
+    persistDaySnapshot({ inflows: nextInflows }, `✅ +${formatCurrency(addedAmt)} salvo em ${methodLabel}!`)
+  }, [inflowInputs, persistDaySnapshot])
+
+  function undoLastInflowAdd(methodKey) {
+    const lastAmt = Number(lastAddedByMethod[methodKey]) || 0
+    if (lastAmt <= 0) return
+    const curInflows = dayStateRef.current.inflows || {}
+    const nextVal = Math.max(0, Math.round(((Number(curInflows[methodKey]) || 0) - lastAmt) * 100) / 100)
+    const nextInflows = { ...curInflows, [methodKey]: nextVal }
+    setDayInflows(nextInflows)
+    setLastAddedByMethod(prev => ({ ...prev, [methodKey]: 0 }))
+    persistDaySnapshot({ inflows: nextInflows }, `↩️ Desfeito ${formatCurrency(lastAmt)}`)
   }
 
-  function handleAddOrUpdateOutflow() {
+  function clearSavedInflowMethod(methodKey) {
+    const methodLabel = INFLOW_METHODS.find(m => m.key === methodKey)?.label || methodKey
+    const curVal = Number(dayStateRef.current.inflows?.[methodKey]) || 0
+    if (curVal <= 0) return
+    if (!confirm(`Zerar o acumulado salvo hoje em ${methodLabel} (${formatCurrency(curVal)})?`)) return
+    const nextInflows = { ...(dayStateRef.current.inflows || {}), [methodKey]: 0 }
+    setDayInflows(nextInflows)
+    setLastAddedByMethod(prev => ({ ...prev, [methodKey]: 0 }))
+    persistDaySnapshot({ inflows: nextInflows }, `🗑️ ${methodLabel} zerado neste dia.`)
+  }
+
+  // Timer automático (2s após parar de digitar) para Entradas do Dia — salva e zera o campo sozinho!
+  useEffect(() => {
+    const activeKeys = Object.keys(inflowInputs).filter(k => {
+      const s = String(inflowInputs[k] || '').trim()
+      return s && !s.endsWith(',') && !s.endsWith('.') && parseMoneyInput(s) > 0
+    })
+    if (activeKeys.length === 0) return
+    const timer = setTimeout(() => {
+      activeKeys.forEach(k => commitInflowField(k))
+    }, 2000)
+    return () => clearTimeout(timer)
+  }, [inflowInputs, commitInflowField])
+
+  const handleAddExtraInflow = useCallback((silentIfEmpty = false) => {
+    const amt = parseMoneyInput(extraInVal)
+    if (amt <= 0) {
+      if (!silentIfEmpty) toast.error('Informe um valor válido para a entrada avulsa.')
+      return
+    }
+    const label = extraInName.trim() || 'Entrada Avulsa / Suprimento'
+    const nextExtra = [
+      ...(dayStateRef.current.extraInflows || []),
+      {
+        id: 'in_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
+        name: label,
+        amount: amt
+      }
+    ]
+    setExtraInflows(nextExtra)
+    setExtraInName('')
+    setExtraInVal('')
+    persistDaySnapshot({ extraInflows: nextExtra }, `✅ Entrada "${label}" (${formatCurrency(amt)}) salva!`)
+  }, [extraInName, extraInVal, persistDaySnapshot])
+
+  function removeExtraInflow(id) {
+    const nextExtra = (dayStateRef.current.extraInflows || []).filter(x => x.id !== id)
+    setExtraInflows(nextExtra)
+    persistDaySnapshot({ extraInflows: nextExtra }, '🗑️ Entrada avulsa removida.')
+  }
+
+  // Auto-save na Entrada Avulsa quando preencheu descrição + valor e parou de digitar
+  useEffect(() => {
+    const raw = String(extraInVal || '').trim()
+    if (!extraInName.trim() || !raw || raw.endsWith(',') || raw.endsWith('.') || parseMoneyInput(raw) <= 0) return
+    const timer = setTimeout(() => {
+      handleAddExtraInflow(true)
+    }, 2200)
+    return () => clearTimeout(timer)
+  }, [extraInName, extraInVal, handleAddExtraInflow])
+
+  const handleAddOrUpdateOutflow = useCallback((silentIfEmpty = false) => {
     const amt = parseMoneyInput(outAmount)
     if (amt <= 0) {
-      toast.error('Informe o valor do pagamento/saída.')
+      if (!silentIfEmpty) toast.error('Informe o valor do pagamento/saída.')
       return
     }
     const catMeta = getOutflowCatMeta(outCategory)
     const finalName = outName.trim() || catMeta.defaultName
+    const curOut = dayStateRef.current.outflows || []
+    let nextOutflows
 
     if (editingOutId) {
-      setOutflows(prev =>
-        prev.map(o =>
-          o.id === editingOutId
-            ? { ...o, category: outCategory, name: finalName, amount: amt, paymentMethod: outChannel }
-            : o
-        )
+      nextOutflows = curOut.map(o =>
+        o.id === editingOutId
+          ? { ...o, category: outCategory, name: finalName, amount: amt, paymentMethod: outChannel }
+          : o
       )
       setEditingOutId(null)
-      toast.success('Pagamento atualizado na lista!')
     } else {
-      setOutflows(prev => [
-        ...prev,
+      nextOutflows = [
+        ...curOut,
         {
           id: 'out_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
           category: outCategory,
@@ -220,12 +372,29 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
           amount: amt,
           paymentMethod: outChannel
         }
-      ])
-      toast.success('Saída adicionada! Lembre-se de salvar o dia.')
+      ]
     }
+    setOutflows(nextOutflows)
     setOutName('')
     setOutAmount('')
-  }
+    persistDaySnapshot(
+      { outflows: nextOutflows },
+      editingOutId
+        ? `✅ Pagamento "${finalName}" atualizado e salvo!`
+        : `✅ Saída "${finalName}" (-${formatCurrency(amt)}) salva automaticamente!`
+    )
+  }, [outAmount, outCategory, outName, outChannel, editingOutId, persistDaySnapshot])
+
+  // Auto-save em Adicionar Pagamento / Saída quando Nome + Valor foram digitados (2.2s sem digitar)
+  useEffect(() => {
+    if (editingOutId) return
+    const raw = String(outAmount || '').trim()
+    if (!outName.trim() || !raw || raw.endsWith(',') || raw.endsWith('.') || parseMoneyInput(raw) <= 0) return
+    const timer = setTimeout(() => {
+      handleAddOrUpdateOutflow(true)
+    }, 2200)
+    return () => clearTimeout(timer)
+  }, [outName, outAmount, editingOutId, handleAddOrUpdateOutflow])
 
   function startEditOutflow(item) {
     setEditingOutId(item.id)
@@ -236,19 +405,38 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
   }
 
   function removeOutflow(id) {
-    setOutflows(prev => prev.filter(o => o.id !== id))
+    const nextOutflows = (dayStateRef.current.outflows || []).filter(o => o.id !== id)
+    setOutflows(nextOutflows)
     if (editingOutId === id) {
       setEditingOutId(null)
       setOutName('')
       setOutAmount('')
     }
+    persistDaySnapshot({ outflows: nextOutflows }, '🗑️ Saída removida e caixa atualizado!')
   }
 
-  async function handleSaveDailyRecord() {
-    let finalOutflows = [...outflows]
-    let finalExtraInflows = [...extraInflows]
+  // Auto-save nas Observações do Dia (1.5s após parar de digitar)
+  useEffect(() => {
+    const savedNotes = existingDayDoc?.notes || ''
+    if (dayNotes === savedNotes) return
+    const timer = setTimeout(() => {
+      persistDaySnapshot({ notes: dayNotes })
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [dayNotes, existingDayDoc?.notes, persistDaySnapshot])
 
-    // Auto-include pending typed outflow if user typed an amount and clicked Save directly
+  async function handleSaveDailyRecord() {
+    const nextInf = { ...(dayStateRef.current.inflows || {}) }
+    Object.keys(inflowInputs).forEach(k => {
+      const v = parseMoneyInput(inflowInputs[k])
+      if (v > 0) nextInf[k] = Math.round(((Number(nextInf[k]) || 0) + v) * 100) / 100
+    })
+    setDayInflows(nextInf)
+    setInflowInputs({ credito: '', debito: '', voucher: '', pix: '', dinheiro: '' })
+
+    let finalOutflows = [...(dayStateRef.current.outflows || [])]
+    let finalExtraInflows = [...(dayStateRef.current.extraInflows || [])]
+
     const pendingOutAmt = parseMoneyInput(outAmount)
     if (pendingOutAmt > 0) {
       const catMeta = getOutflowCatMeta(outCategory)
@@ -274,7 +462,6 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
       setEditingOutId(null)
     }
 
-    // Auto-include pending extra inflow
     const pendingExtraAmt = parseMoneyInput(extraInVal)
     if (pendingExtraAmt > 0) {
       finalExtraInflows.push({
@@ -287,22 +474,10 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
       setExtraInVal('')
     }
 
-    setSavingDay(true)
-    try {
-      await saveFinanceDay({
-        date: selectedDate,
-        inflows: parsedInflows,
-        extraInflows: finalExtraInflows,
-        outflows: finalOutflows,
-        notes: dayNotes
-      })
-      toast.success(`Movimento de ${formatDateBR(selectedDate)} salvo no caixa!`)
-    } catch (err) {
-      console.error('Erro ao salvar lançamento diário:', err)
-      toast.error('Erro ao salvar dia: ' + (err.message || 'Tente novamente.'))
-    } finally {
-      setSavingDay(false)
-    }
+    await persistDaySnapshot(
+      { inflows: nextInf, extraInflows: finalExtraInflows, outflows: finalOutflows, notes: dayNotes },
+      `Movimento de ${formatDateBR(selectedDate)} sincronizado no caixa!`
+    )
   }
 
   // ===== TAB 2: EMPLOYEE PAYROLL STATE =====
@@ -368,11 +543,12 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
     setEditingPayId(null)
   }
 
-  async function handleSavePayroll(e) {
+  const handleSavePayroll = useCallback(async (e, silentIfIncomplete = false) => {
     e?.preventDefault?.()
+    if (savingPay) return
     const empName = (isManualPayEmp ? payEmpManual : payEmpSelect).trim()
     if (!empName) {
-      toast.error('Selecione ou digite o nome do funcionário.')
+      if (!silentIfIncomplete) toast.error('Selecione ou digite o nome do funcionário.')
       return
     }
     if (isForbiddenCrossStoreEmployee?.(empName)) {
@@ -381,11 +557,11 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
     }
     const amt = parseMoneyInput(payAmount)
     if (amt <= 0) {
-      toast.error('Informe o valor pago ao funcionário.')
+      if (!silentIfIncomplete) toast.error('Informe o valor pago ao funcionário.')
       return
     }
     if (!payDate) {
-      toast.error('Informe a data da saída no caixa.')
+      if (!silentIfIncomplete) toast.error('Informe a data da saída no caixa.')
       return
     }
 
@@ -401,7 +577,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
         paymentMethod: payChannel,
         notes: payNotes
       })
-      toast.success(editingPayId ? 'Pagamento atualizado!' : `Pagamento de ${empName} lançado no caixa!`)
+      toast.success(editingPayId ? 'Pagamento atualizado!' : `✅ Pagamento de ${empName} (${formatCurrency(amt)}) salvo automaticamente!`)
       resetPayrollForm()
     } catch (err) {
       console.error('Erro ao salvar pagamento de funcionário:', err)
@@ -409,7 +585,19 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
     } finally {
       setSavingPay(false)
     }
-  }
+  }, [savingPay, isManualPayEmp, payEmpManual, payEmpSelect, isForbiddenCrossStoreEmployee, store?.shortName, payAmount, payDate, editingPayId, payType, payRefMonth, payChannel, payNotes, saveFinancePayroll, selectedMonth])
+
+  // Auto-save em Pagamento de Funcionário quando Funcionário + Valor foram preenchidos (2.2s sem digitar)
+  useEffect(() => {
+    if (editingPayId || savingPay) return
+    const empName = (isManualPayEmp ? payEmpManual : payEmpSelect).trim()
+    const raw = String(payAmount || '').trim()
+    if (!empName || !raw || raw.endsWith(',') || raw.endsWith('.') || parseMoneyInput(raw) <= 0) return
+    const timer = setTimeout(() => {
+      handleSavePayroll(null, true)
+    }, 2200)
+    return () => clearTimeout(timer)
+  }, [editingPayId, savingPay, isManualPayEmp, payEmpManual, payEmpSelect, payAmount, handleSavePayroll])
 
   function startEditPayroll(p) {
     const existsInOptions = allEmployeeOptions.includes(p.employeeName)
@@ -944,10 +1132,13 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] font-extrabold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  ⚡ {savingDay ? 'Salvando...' : (autoSaveLabel || 'Auto-salvamento ativo')}
+                </span>
                 {existingDayDoc ? (
                   <span className="text-xs font-bold px-3 py-1.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    ✅ Dia Preenchido • Editando {formatDateBR(selectedDate, true)}
+                    ✅ Dia Preenchido • {formatDateBR(selectedDate, true)}
                   </span>
                 ) : (
                   <span className="text-xs font-bold px-3 py-1.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
@@ -968,7 +1159,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                       <span>Entradas do Dia</span>
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Vendas por modalidade recebidas em {formatDateBR(selectedDate)}
+                      Digite o valor para somar e salvar automaticamente (o campo volta a 0,00)
                     </p>
                   </div>
                   <div className="text-right">
@@ -981,23 +1172,53 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
 
                 <div className="space-y-3">
                   {INFLOW_METHODS.map(method => {
+                    const savedVal = dayInflows[method.key] || 0
+                    const typingVal = typedInflows[method.key] || 0
                     const numVal = parsedInflows[method.key] || 0
+                    const lastAdded = lastAddedByMethod[method.key] || 0
                     const pct = dayTotalInflows > 0 ? ((numVal / dayTotalInflows) * 100).toFixed(0) : null
                     return (
                       <div
                         key={method.key}
                         className="p-3 rounded-2xl border border-slate-200/80 bg-slate-50/60 focus-within:bg-white focus-within:border-indigo-400 transition"
                       >
-                        <div className="flex items-center justify-between mb-1">
+                        <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
                           <label className="text-xs font-extrabold text-slate-700 flex items-center gap-1.5">
                             <span className="text-base">{method.icon}</span>
                             <span>{method.label}</span>
                           </label>
-                          {numVal > 0 && pct !== null && (
-                            <span className="text-[11px] font-bold text-slate-400">
-                              {pct}% do dia
-                            </span>
-                          )}
+                          <div className="flex items-center gap-1.5">
+                            {savedVal > 0 && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                Salvo: {formatCurrency(savedVal)}
+                              </span>
+                            )}
+                            {lastAdded > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => undoLastInflowAdd(method.key)}
+                                title={`Desfazer último lançamento (+${formatCurrency(lastAdded)})`}
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 hover:bg-amber-200 cursor-pointer"
+                              >
+                                ↩️
+                              </button>
+                            )}
+                            {savedVal > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => clearSavedInflowMethod(method.key)}
+                                title={`Zerar acumulado de ${method.label} neste dia`}
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-600 border border-rose-200 hover:bg-rose-100 cursor-pointer"
+                              >
+                                Zerar
+                              </button>
+                            )}
+                            {numVal > 0 && pct !== null && (
+                              <span className="text-[10px] font-bold text-slate-400">
+                                {pct}%
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <div className="relative flex items-center">
                           <span className="absolute left-3 text-sm font-bold text-slate-400">R$</span>
@@ -1009,8 +1230,27 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                             onChange={e =>
                               setInflowInputs(prev => ({ ...prev, [method.key]: e.target.value }))
                             }
-                            className="w-full pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 bg-white font-extrabold text-slate-900 text-base focus:outline-none focus:border-indigo-500"
+                            onBlur={() => commitInflowField(method.key)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                commitInflowField(method.key)
+                              }
+                            }}
+                            className="w-full pl-10 pr-20 py-2.5 rounded-xl border border-slate-200 bg-white font-extrabold text-slate-900 text-base focus:outline-none focus:border-indigo-500"
                           />
+                          {typingVal > 0 && (
+                            <button
+                              type="button"
+                              onMouseDown={e => {
+                                e.preventDefault()
+                                commitInflowField(method.key)
+                              }}
+                              className="absolute right-2 px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-extrabold shadow-xs cursor-pointer"
+                            >
+                              + Salvar
+                            </button>
+                          )}
                         </div>
                       </div>
                     )
@@ -1031,7 +1271,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                             <span className="font-extrabold text-emerald-700">{formatCurrency(item.amount)}</span>
                             <button
                               type="button"
-                              onClick={() => setExtraInflows(prev => prev.filter(x => x.id !== item.id))}
+                              onClick={() => removeExtraInflow(item.id)}
                               className="text-rose-500 font-bold hover:text-rose-700 cursor-pointer px-1"
                             >
                               ✕
@@ -1051,39 +1291,63 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                       ➕ Adicionar suprimento ou outra entrada avulsa
                     </button>
                   ) : (
-                    <div className="p-3 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-2">
-                      <div className="text-xs font-bold text-emerald-900">Nova Entrada Avulsa</div>
+                    <div
+                      ref={extraBoxRef}
+                      onBlur={e => {
+                        if (!extraBoxRef.current?.contains(e.relatedTarget) && parseMoneyInput(extraInVal) > 0) {
+                          handleAddExtraInflow(true)
+                        }
+                      }}
+                      className="p-3 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-2"
+                    >
+                      <div className="text-xs font-bold text-emerald-900">Nova Entrada Avulsa (Auto-salva)</div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <input
                           type="text"
                           placeholder="Descrição (ex: Encomenda, Troco)"
                           value={extraInName}
                           onChange={e => setExtraInName(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              handleAddExtraInflow()
+                            }
+                          }}
                           className="input text-xs py-2 min-h-[38px]"
                         />
                         <input
                           type="text"
                           inputMode="decimal"
-                          placeholder="Valor R$"
+                          placeholder="0,00"
                           value={extraInVal}
                           onChange={e => setExtraInVal(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              handleAddExtraInflow()
+                            }
+                          }}
                           className="input text-xs font-bold py-2 min-h-[38px]"
                         />
                       </div>
                       <div className="flex justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => setShowExtraInflowForm(false)}
+                          onClick={() => {
+                            setExtraInName('')
+                            setExtraInVal('')
+                            setShowExtraInflowForm(false)
+                          }}
                           className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 bg-white border border-slate-200 cursor-pointer"
                         >
-                          Cancelar
+                          Fechar
                         </button>
                         <button
                           type="button"
-                          onClick={handleAddExtraInflow}
+                          onClick={() => handleAddExtraInflow()}
                           className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-emerald-600 cursor-pointer"
                         >
-                          + Incluir Entrada
+                          + Incluir & Salvar
                         </button>
                       </div>
                     </div>
@@ -1112,10 +1376,18 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                 </div>
 
                 {/* Add / Edit Named Payment Builder */}
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/90 space-y-3">
+                <div
+                  ref={outflowBoxRef}
+                  onBlur={e => {
+                    if (!editingOutId && !outflowBoxRef.current?.contains(e.relatedTarget) && parseMoneyInput(outAmount) > 0) {
+                      handleAddOrUpdateOutflow(true)
+                    }
+                  }}
+                  className="p-4 rounded-2xl bg-slate-50 border border-slate-200/90 space-y-3"
+                >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
-                      {editingOutId ? '✏️ Editando Pagamento' : '➕ Adicionar Pagamento / Saída'}
+                      {editingOutId ? '✏️ Editando Pagamento' : '➕ Adicionar Pagamento / Saída (Auto-Salva)'}
                     </span>
                     {editingOutId && (
                       <button
@@ -1182,6 +1454,12 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                         placeholder={getOutflowCatMeta(outCategory).placeholder}
                         value={outName}
                         onChange={e => setOutName(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' && parseMoneyInput(outAmount) > 0) {
+                            e.preventDefault()
+                            handleAddOrUpdateOutflow()
+                          }
+                        }}
                         className="input text-sm font-semibold py-2.5 min-h-[44px]"
                       />
                     </div>
@@ -1222,10 +1500,10 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
 
                   <button
                     type="button"
-                    onClick={handleAddOrUpdateOutflow}
+                    onClick={() => handleAddOrUpdateOutflow()}
                     className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm shadow-sm cursor-pointer transition flex items-center justify-center gap-2"
                   >
-                    <span>{editingOutId ? '✅ Salvar Alteração no Pagamento' : '➕ Incluir Pagamento na Lista do Dia'}</span>
+                    <span>{editingOutId ? '✅ Salvar Alteração no Pagamento' : '⚡ Adicionar & Salvar Automaticamente'}</span>
                   </button>
                 </div>
 
@@ -1337,6 +1615,11 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                     placeholder="Ex: Dia chuvoso, movimento forte à tarde, conferido por..."
                     value={dayNotes}
                     onChange={e => setDayNotes(e.target.value)}
+                    onBlur={() => {
+                      if (dayNotes !== (existingDayDoc?.notes || '')) {
+                        persistDaySnapshot({ notes: dayNotes })
+                      }
+                    }}
                     className="input text-sm py-2.5 min-h-[44px]"
                   />
                 </div>
@@ -1357,7 +1640,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                     onClick={handleSaveDailyRecord}
                     className="btn btn-primary py-3.5 px-6 text-sm sm:text-base font-extrabold shadow-lg cursor-pointer"
                   >
-                    {savingDay ? 'Salvando...' : `💾 Salvar Dia (${formatDateBR(selectedDate).slice(0, 5)})`}
+                    {savingDay ? '⏳ Salvando...' : `✅ Sincronizado (${formatDateBR(selectedDate).slice(0, 5)})`}
                   </button>
                 </div>
               </div>
@@ -1416,7 +1699,16 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                   )}
                 </div>
 
-                <form onSubmit={handleSavePayroll} className="space-y-3">
+                <form
+                  ref={payrollBoxRef}
+                  onSubmit={e => handleSavePayroll(e, false)}
+                  onBlur={e => {
+                    if (!editingPayId && !payrollBoxRef.current?.contains(e.relatedTarget) && parseMoneyInput(payAmount) > 0) {
+                      handleSavePayroll(null, true)
+                    }
+                  }}
+                  className="space-y-3"
+                >
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-xs font-bold text-slate-600 uppercase">
@@ -1476,7 +1768,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
                       <input
                         type="text"
                         inputMode="decimal"
-                        placeholder="Ex: 650,00"
+                        placeholder="0,00"
                         value={payAmount}
                         onChange={e => setPayAmount(e.target.value)}
                         className="input text-base font-extrabold"
