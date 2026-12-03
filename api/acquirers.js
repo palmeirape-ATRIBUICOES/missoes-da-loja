@@ -1,7 +1,13 @@
 // ============================================================================
-// Integração Oficial Stone & Rede (Itaú) — API Gestão de Vendas + Conciliação + OCR Filipeta
-// Isolado estritamente por loja (loja_principal = Maná | loja_bogados = Bogados)
+// Integração Automática 24h Stone & Rede (Itaú) — Conciliação Diária + Refresh ao Entrar
+// Isolamento Estrito por Loja:
+//   - loja_principal (Maná de Deus) -> STONE_SECRET_KEY_MANA | REDE_CLIENT_ID_MANA / REDE_CLIENT_SECRET_MANA
+//   - loja_bogados   (Bogados)      -> STONE_SECRET_KEY_BOGADOS | REDE_CLIENT_ID_BOGADOS / REDE_CLIENT_SECRET_BOGADOS
 // ============================================================================
+
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'missoes-drive'
+const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || 'AIzaSyDsWJ9VVMSIsQNtifkLVnRNnbzU7favF7s'
+const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`
 
 const REDE_PROD_BASE = 'https://api.userede.com.br/redelabs'
 const REDE_SANDBOX_BASE = 'https://rl7-sandbox-api.useredecloud.com.br'
@@ -16,6 +22,154 @@ function round2(n) {
   return Math.round((Number(n) || 0) * 100) / 100
 }
 
+function getBrazilNowParts(date = new Date()) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
+  const parts = Object.fromEntries(fmt.formatToParts(date).map(p => [p.type, p.value]))
+  return {
+    dateISO: `${parts.year}-${parts.month}-${parts.day}`,
+    timeHM: `${parts.hour}:${parts.minute}`,
+    humanBR: `${parts.day}/${parts.month}/${parts.year}, ${parts.hour}:${parts.minute}:${parts.second}`
+  }
+}
+
+function shiftIsoDate(dateISO, deltaDays) {
+  const [y, m, d] = String(dateISO).split('-').map(Number)
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays))
+  return dt.toISOString().slice(0, 10)
+}
+
+// ---------- Isolamento Estrito de Credenciais por Unidade ----------
+export function getStoreAcquirerCredentials(storeId) {
+  if (storeId === 'loja_principal') {
+    return {
+      storeId: 'loja_principal',
+      stoneSecretKey: process.env.STONE_SECRET_KEY_MANA || process.env.STONE_SECRET_KEY || '',
+      redeClientId: process.env.REDE_CLIENT_ID_MANA || process.env.REDE_CLIENT_ID || '',
+      redeClientSecret: process.env.REDE_CLIENT_SECRET_MANA || process.env.REDE_CLIENT_SECRET || ''
+    }
+  }
+  if (storeId === 'loja_bogados') {
+    return {
+      storeId: 'loja_bogados',
+      stoneSecretKey: process.env.STONE_SECRET_KEY_BOGADOS || '',
+      redeClientId: process.env.REDE_CLIENT_ID_BOGADOS || '',
+      redeClientSecret: process.env.REDE_CLIENT_SECRET_BOGADOS || ''
+    }
+  }
+  if (storeId === 'loja_bar') {
+    return {
+      storeId: 'loja_bar',
+      stoneSecretKey: process.env.STONE_SECRET_KEY_BAR || '',
+      redeClientId: process.env.REDE_CLIENT_ID_BAR || '',
+      redeClientSecret: process.env.REDE_CLIENT_SECRET_BAR || ''
+    }
+  }
+  return { storeId: storeId || 'unknown', stoneSecretKey: '', redeClientId: '', redeClientSecret: '' }
+}
+
+// ---------- Firestore REST Helpers ----------
+function jsToFirestoreValue(val) {
+  if (val === null || val === undefined) return { nullValue: null }
+  if (typeof val === 'boolean') return { booleanValue: val }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { integerValue: '0' }
+    if (Number.isInteger(val)) return { integerValue: String(val) }
+    return { doubleValue: val }
+  }
+  if (typeof val === 'string') return { stringValue: val }
+  if (Array.isArray(val)) return { arrayValue: { values: val.map(jsToFirestoreValue) } }
+  if (typeof val === 'object') {
+    const fields = {}
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = jsToFirestoreValue(v)
+    }
+    return { mapValue: { fields } }
+  }
+  return { stringValue: String(val) }
+}
+
+function jsToFirestoreFields(obj) {
+  const fields = {}
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v !== undefined) fields[k] = jsToFirestoreValue(v)
+  }
+  return fields
+}
+
+function firestoreValueToJs(fVal) {
+  if (!fVal || typeof fVal !== 'object') return null
+  if ('stringValue' in fVal) return fVal.stringValue
+  if ('integerValue' in fVal) return Number(fVal.integerValue)
+  if ('doubleValue' in fVal) return Number(fVal.doubleValue)
+  if ('booleanValue' in fVal) return Boolean(fVal.booleanValue)
+  if ('timestampValue' in fVal) return fVal.timestampValue
+  if ('nullValue' in fVal) return null
+  if ('arrayValue' in fVal) return (fVal.arrayValue?.values || []).map(firestoreValueToJs)
+  if ('mapValue' in fVal) return firestoreFieldsToJs(fVal.mapValue?.fields || {})
+  return null
+}
+
+function firestoreFieldsToJs(fields) {
+  const out = {}
+  for (const [k, v] of Object.entries(fields || {})) {
+    out[k] = firestoreValueToJs(v)
+  }
+  return out
+}
+
+async function getFirebaseAnonToken() {
+  const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${FIREBASE_API_KEY}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ returnSecureToken: true })
+  })
+  if (!res.ok) throw new Error(`Firebase Auth REST erro ${res.status}`)
+  const data = await res.json()
+  return data.idToken
+}
+
+async function fsGetDoc(docPath, idToken) {
+  const res = await fetch(`${FIRESTORE_BASE}/${docPath}`, {
+    headers: idToken ? { Authorization: `Bearer ${idToken}` } : {}
+  })
+  if (res.status === 404) return null
+  if (!res.ok) return null
+  const doc = await res.json()
+  const id = doc.name ? doc.name.split('/').pop() : ''
+  return { id, ...firestoreFieldsToJs(doc.fields || {}) }
+}
+
+async function fsSetDoc(docPath, obj, idToken) {
+  const payload = {
+    fields: {
+      ...jsToFirestoreFields(obj),
+      updatedAt: { timestampValue: new Date().toISOString() }
+    }
+  }
+  const res = await fetch(`${FIRESTORE_BASE}/${docPath}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`
+    },
+    body: JSON.stringify(payload)
+  })
+  if (!res.ok) {
+    const txt = await res.text()
+    throw new Error(`Firestore write erro (${docPath}): ${res.status} ${txt.slice(0, 120)}`)
+  }
+}
+
+// ---------- Classificadores de Modalidade ----------
 function classifyModality(rawModality = '', rawBrand = '') {
   const s = `${rawModality} ${rawBrand}`
     .normalize('NFD')
@@ -28,12 +182,27 @@ function classifyModality(rawModality = '', rawBrand = '') {
   return 'credito'
 }
 
-// ---------- Autenticação OAuth2 Rede (Tenta Produção -> Fallback Automático Sandbox) ----------
+function extractXmlTag(block, tagName) {
+  const rx = new RegExp(`<${tagName}>([^<]*)</${tagName}>`, 'i')
+  const m = block.match(rx)
+  return m ? m[1].trim() : ''
+}
+
+function mapStoneAccountType(accType = '', brandCode = '') {
+  const t = String(accType).toUpperCase().trim()
+  if (t === 'PIX') return 'pix'
+  if (t === 'VCHR' || t === 'ALIM' || t === 'REFE' || t === 'BNFC') return 'voucher'
+  if (t === 'DEBT') return 'debito'
+  if (t === 'CRDT') return 'credito'
+  return classifyModality(accType, brandCode)
+}
+
+// ---------- Autenticação OAuth2 Rede ----------
 async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto') {
   const cid = String(clientId || '').trim()
   const sec = String(clientSecret || '').trim()
   if (!cid || !sec) {
-    throw new Error('Credenciais da Rede (REDE_CLIENT_ID / REDE_CLIENT_SECRET) não configuradas.')
+    throw new Error('Credenciais da Rede não configuradas para esta loja.')
   }
 
   const basic = Buffer.from(`${cid}:${sec}`).toString('base64')
@@ -75,7 +244,7 @@ async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto')
           scope
         }
       }
-      lastErr = `HTTP ${resp.status} (${candidate.env}): ${text.slice(0, 160)}`
+      lastErr = `HTTP ${resp.status} (${candidate.env})`
     } catch (err) {
       lastErr = `${candidate.env}: ${err.message}`
     }
@@ -84,15 +253,14 @@ async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto')
   throw new Error(`Falha na autenticação OAuth2 Rede — ${lastErr}`)
 }
 
-// ---------- Consulta Vendas na API Gestão de Vendas da Rede ----------
+// ---------- Consulta Vendas Rede (API Gestão de Vendas) ----------
 async function fetchRedeSalesByPeriod({ pv, startDate, endDate, clientId, clientSecret }) {
   const cleanPv = String(pv || '').replace(/\D/g, '')
   if (!cleanPv) {
-    throw new Error('Informe o Número PV (Filiação Rede) da loja para consultar as vendas.')
+    throw new Error('Informe o Número PV (Filiação Rede) desta loja.')
   }
 
   const auth = await getRedeAccessToken(clientId, clientSecret, 'auto')
-
   const params = new URLSearchParams({
     parentCompanyNumber: cleanPv,
     subsidiaries: cleanPv,
@@ -119,14 +287,10 @@ async function fetchRedeSalesByPeriod({ pv, startDate, endDate, clientId, client
         ok: false,
         environment: 'sandbox',
         needsProductionUpgrade: true,
-        message:
-          'Autenticação OAuth2 da Rede validada com sucesso no Sandbox! Para puxar as vendas reais do seu PV (' +
-          cleanPv +
-          '), envie o e-mail para ecommerce@userede.com.br pedindo a chave de Produção (enquanto isso, use a aba de Planilha CSV ou Foto da Filipeta ao lado!).',
-        rawStatus: resp.status
+        message: `Chave Rede validada em Sandbox! Assim que a Rede liberar sua chave de Produção para o PV ${cleanPv}, a sincronização automática puxará as vendas reais.`
       }
     }
-    throw new Error(payload?.message || `Rede retornou HTTP ${resp.status}: ${rawText.slice(0, 180)}`)
+    throw new Error(payload?.message || `Rede retornou HTTP ${resp.status}`)
   }
 
   const rawList =
@@ -177,45 +341,23 @@ async function fetchRedeSalesByPeriod({ pv, startDate, endDate, clientId, client
   }
 }
 
-function shiftIsoDate(dateISO, deltaDays) {
-  const [y, m, d] = String(dateISO).split('-').map(Number)
-  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays))
-  return dt.toISOString().slice(0, 10)
-}
-
-function extractXmlTag(block, tagName) {
-  const rx = new RegExp(`<${tagName}>([^<]*)</${tagName}>`, 'i')
-  const m = block.match(rx)
-  return m ? m[1].trim() : ''
-}
-
-function mapStoneAccountType(accType = '', brandCode = '') {
-  const t = String(accType).toUpperCase().trim()
-  if (t === 'PIX') return 'pix'
-  if (t === 'VCHR' || t === 'ALIM' || t === 'REFE' || t === 'BNFC') return 'voucher'
-  if (t === 'DEBT') return 'debito'
-  if (t === 'CRDT') return 'credito'
-  return classifyModality(accType, brandCode)
-}
-
-// ---------- Consulta Vendas Reais na API Oficial de Conciliação Stone v2 ----------
+// ---------- Consulta Vendas Stone (API Oficial de Conciliação v2) ----------
 async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, endDate }) {
   const sk = String(stoneSecretKey || '').trim()
   if (!sk) {
-    throw new Error('Chave STONE_SECRET_KEY não configurada.')
+    throw new Error('Chave da Stone não configurada para esta loja.')
   }
   const cleanCode = String(stoneCode || '').replace(/\D/g, '')
   if (!cleanCode) {
-    throw new Error('Digite o Stone Code (9 dígitos) desta loja para puxar as vendas da Stone.')
+    throw new Error('Stone Code (9 dígitos) ainda não configurado para esta loja.')
   }
 
   const basic = Buffer.from(`${sk}:`).toString('base64')
-  const todayISO = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
+  const { dateISO: todayISO } = getBrazilNowParts()
 
-  // Na API de Conciliação v2 da Stone, as vendas do dia D normalmente saem no arquivo referenceDate = D+1 (após fechamento noturno) ou D
   const candidateRefDates = new Set()
   let cursor = startDate
-  while (cursor <= (endDate || startDate) && candidateRefDates.size < 10) {
+  while (cursor <= (endDate || startDate) && candidateRefDates.size < 14) {
     candidateRefDates.add(cursor)
     const nextDay = shiftIsoDate(cursor, 1)
     if (nextDay <= shiftIsoDate(todayISO, 1)) {
@@ -229,42 +371,43 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
   let fetchedFilesCount = 0
   let forbiddenStoneCode = false
 
-  for (const refDate of candidateRefDates) {
-    const url = `https://conciliation.stone.com.br/v2/merchant/conciliation-file?affiliationCode=${cleanCode}&referenceDate=${refDate}`
-    const resp = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        Authorization: `Basic ${basic}`,
-        'x-user-type': 'client',
-        'X-Accept-Redirect': 'true',
-        Accept: 'application/xml, application/json, text/xml, */*'
+  // Faz as chamadas em paralelo para rapidez máxima ao abrir o app
+  const responses = await Promise.all(
+    Array.from(candidateRefDates).map(async (refDate) => {
+      try {
+        const url = `https://conciliation.stone.com.br/v2/merchant/conciliation-file?affiliationCode=${cleanCode}&referenceDate=${refDate}`
+        const resp = await fetch(url, {
+          method: 'GET',
+          redirect: 'follow',
+          headers: {
+            Authorization: `Basic ${basic}`,
+            'x-user-type': 'client',
+            'X-Accept-Redirect': 'true',
+            Accept: 'application/xml, application/json, text/xml, */*'
+          }
+        })
+        const text = resp.ok ? await resp.text() : ''
+        return { refDate, status: resp.status, ok: resp.ok, text }
+      } catch {
+        return { refDate, status: 0, ok: false, text: '' }
       }
     })
+  )
 
-    if (resp.status === 401) {
-      throw new Error('Chave de conciliação da Stone recusada (401). Verifique se a chave pertence a esta conta.')
+  for (const item of responses) {
+    if (item.status === 401) {
+      throw new Error('Chave de conciliação da Stone recusada (401).')
     }
-    if (resp.status === 403) {
+    if (item.status === 403) {
       forbiddenStoneCode = true
       continue
     }
-    if (resp.status === 404 || resp.status === 204) {
-      continue
-    }
-    if (!resp.ok) {
-      continue
-    }
+    if (!item.ok || !item.text) continue
+    if (!item.text.includes('<FinancialTransactions') && !item.text.includes('<Conciliation')) continue
 
-    const xmlText = await resp.text()
-    if (!xmlText || (!xmlText.includes('<FinancialTransactions') && !xmlText.includes('<Conciliation'))) {
-      continue
-    }
     fetchedFilesCount += 1
-
-    // Extrai cada bloco <Transaction>...</Transaction> dentro de <FinancialTransactions>
-    const finSectionMatch = xmlText.match(/<FinancialTransactions>([\s\S]*?)<\/FinancialTransactions>/i)
-    const finXml = finSectionMatch ? finSectionMatch[1] : xmlText
+    const finSectionMatch = item.text.match(/<FinancialTransactions>([\s\S]*?)<\/FinancialTransactions>/i)
+    const finXml = finSectionMatch ? finSectionMatch[1] : item.text
     const txBlocks = finXml.match(/<Transaction>[\s\S]*?<\/Transaction>/gi) || []
 
     for (const block of txBlocks) {
@@ -273,7 +416,7 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
       if (txKey) seenTxKeys.add(txKey)
 
       const rawDt = extractXmlTag(block, 'AuthorizationDateTime') || extractXmlTag(block, 'CaptureDateTime')
-      let saleDate = refDate
+      let saleDate = item.refDate
       if (/^\d{8}/.test(rawDt)) {
         saleDate = `${rawDt.slice(0, 4)}-${rawDt.slice(4, 6)}-${rawDt.slice(6, 8)}`
       }
@@ -284,7 +427,6 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
       const gross = round2(Math.max(0, captured - canceled))
       if (gross <= 0) continue
 
-      // Soma NetAmount das parcelas (<Installment><NetAmount>...</NetAmount></Installment>) se presente
       const instBlocks = block.match(/<Installment>[\s\S]*?<\/Installment>/gi) || []
       let netSum = 0
       for (const ib of instBlocks) {
@@ -320,9 +462,7 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
 
   const days = Object.values(byDate).sort((a, b) => a.date.localeCompare(b.date))
   if (days.length === 0 && forbiddenStoneCode && fetchedFilesCount === 0) {
-    throw new Error(
-      `O Stone Code ${cleanCode} não pertence à conta dessa chave Stone (ou cada loja possui sua própria conta Stone). Confira os 9 dígitos do Stone Code desta unidade!`
-    )
+    throw new Error(`O Stone Code ${cleanCode} não pertence à chave configurada desta loja.`)
   }
 
   return {
@@ -333,18 +473,221 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
     totalTransactions: seenTxKeys.size,
     note:
       days.length === 0 && startDate >= todayISO
-        ? 'A Stone gera o arquivo oficial de conciliação após o fechamento noturno do dia (D+1). Teste puxar a data de ONTEM ou use a Foto da Filipeta para parciais do próprio dia!'
+        ? 'A Stone disponibiliza o arquivo fechado na virada noturna; vendas dos dias anteriores já conciliam sozinhas.'
         : ''
   }
 }
 
-// ---------- Leitura IA de Foto da Filipeta / Print do App Stone ou Rede ----------
+// ---------- Motor Idempotente de Conciliação Automática no Firestore ----------
+export async function autoReconcileStore({ storeId, lookbackDays = 5, idToken: existingToken = null }) {
+  if (!storeId || !['loja_principal', 'loja_bogados', 'loja_bar'].includes(storeId)) {
+    return { ok: false, error: 'Loja inválida para conciliação.' }
+  }
+
+  const creds = getStoreAcquirerCredentials(storeId)
+  const hasAnyEnvCred = Boolean(creds.stoneSecretKey || (creds.redeClientId && creds.redeClientSecret))
+  if (!hasAnyEnvCred) {
+    return {
+      ok: true,
+      skipped: true,
+      storeId,
+      reason: 'no_store_credentials_configured',
+      message: 'Aguardando cadastro das chaves próprias desta loja.'
+    }
+  }
+
+  const idToken = existingToken || (await getFirebaseAnonToken())
+  const cfg = (await fsGetDoc(`stores/${storeId}/config/acquirers`, idToken)) || {}
+  const stoneCode = String(cfg.stoneCode || '').replace(/\D/g, '')
+  const redePv = String(cfg.redePv || '').replace(/\D/g, '')
+  const valueMode = cfg.valueMode === 'net' ? 'net' : 'gross'
+
+  if (!stoneCode && !redePv) {
+    return {
+      ok: true,
+      needsIdentifierSetup: true,
+      storeId,
+      hasStoneKey: Boolean(creds.stoneSecretKey),
+      hasRedeKey: Boolean(creds.redeClientId && creds.redeClientSecret),
+      message: 'Informe 1 única vez o Stone Code / Nº PV Rede desta loja para ativar a conciliação 100% automática.'
+    }
+  }
+
+  const { dateISO: todayISO, humanBR, timeHM } = getBrazilNowParts()
+  const safeLookback = Math.max(1, Math.min(10, Number(lookbackDays) || 5))
+  const startDate = shiftIsoDate(todayISO, -safeLookback)
+  const endDate = todayISO
+
+  let stoneRes = null
+  let stoneErr = ''
+  let redeRes = null
+  let redeErr = ''
+
+  await Promise.all([
+    (async () => {
+      if (creds.stoneSecretKey && stoneCode) {
+        try {
+          stoneRes = await fetchStoneSalesByPeriod({
+            stoneCode,
+            stoneSecretKey: creds.stoneSecretKey,
+            startDate,
+            endDate
+          })
+        } catch (e) {
+          stoneErr = e.message
+        }
+      }
+    })(),
+    (async () => {
+      if (creds.redeClientId && creds.redeClientSecret && redePv) {
+        try {
+          redeRes = await fetchRedeSalesByPeriod({
+            pv: redePv,
+            startDate,
+            endDate,
+            clientId: creds.redeClientId,
+            clientSecret: creds.redeClientSecret
+          })
+          if (redeRes && !redeRes.ok) {
+            redeErr = redeRes.environment === 'sandbox' ? 'sandbox_homologated' : (redeRes.message || 'erro_rede')
+          }
+        } catch (e) {
+          redeErr = e.message
+        }
+      }
+    })()
+  ])
+
+  const stoneByDate = {}
+  for (const d of (stoneRes?.days || [])) stoneByDate[d.date] = d
+
+  const redeByDate = {}
+  if (redeRes?.ok) {
+    for (const d of (redeRes.days || [])) redeByDate[d.date] = d
+  }
+
+  const allDates = Array.from(new Set([...Object.keys(stoneByDate), ...Object.keys(redeByDate)])).sort()
+  let updatedDaysCount = 0
+
+  for (const dt of allDates) {
+    const docPath = `stores/${storeId}/state/finance_days/items/${dt}`
+    const existing = await fsGetDoc(docPath, idToken)
+    const prevInf = existing?.inflows || { credito: 0, debito: 0, voucher: 0, pix: 0, dinheiro: 0 }
+    const prevAuto = existing?.autoAcquirers || {}
+    const prevStone = prevAuto.stone || { credito: 0, debito: 0, voucher: 0, pix: 0 }
+    const prevRede = prevAuto.rede || { credito: 0, debito: 0, voucher: 0, pix: 0 }
+
+    const nextAuto = { ...prevAuto }
+    if (stoneByDate[dt]) {
+      const sb = valueMode === 'net' ? stoneByDate[dt].net : stoneByDate[dt].gross
+      nextAuto.stone = {
+        ...sb,
+        grossTotal: stoneByDate[dt].grossTotal,
+        feeTotal: stoneByDate[dt].feeTotal,
+        netTotal: stoneByDate[dt].netTotal,
+        txCount: stoneByDate[dt].txCount,
+        valueMode,
+        syncedAtMs: Date.now()
+      }
+    }
+    if (redeByDate[dt]) {
+      const rb = valueMode === 'net' ? redeByDate[dt].net : redeByDate[dt].gross
+      nextAuto.rede = {
+        ...rb,
+        grossTotal: redeByDate[dt].grossTotal,
+        feeTotal: redeByDate[dt].feeTotal,
+        netTotal: redeByDate[dt].netTotal,
+        txCount: redeByDate[dt].txCount,
+        valueMode,
+        syncedAtMs: Date.now()
+      }
+    }
+
+    const effStone = nextAuto.stone || prevStone
+    const effRede = nextAuto.rede || prevRede
+
+    const nextInflows = {
+      credito: Number(prevInf.credito) || 0,
+      debito: Number(prevInf.debito) || 0,
+      voucher: Number(prevInf.voucher) || 0,
+      pix: Number(prevInf.pix) || 0,
+      dinheiro: Number(prevInf.dinheiro) || 0
+    }
+
+    for (const mod of ['credito', 'debito', 'voucher', 'pix']) {
+      const manualPart = Math.max(
+        0,
+        round2((Number(prevInf[mod]) || 0) - (Number(prevStone[mod]) || 0) - (Number(prevRede[mod]) || 0))
+      )
+      nextInflows[mod] = round2(manualPart + (Number(effStone[mod]) || 0) + (Number(effRede[mod]) || 0))
+    }
+
+    const changed = ['credito', 'debito', 'voucher', 'pix'].some(
+      m => Math.abs((Number(nextInflows[m]) || 0) - (Number(prevInf[m]) || 0)) >= 0.01
+    )
+
+    if (!changed && existing?.autoAcquirers) {
+      continue
+    }
+
+    const extraInflows = Array.isArray(existing?.extraInflows) ? existing.extraInflows : []
+    const outflows = Array.isArray(existing?.outflows) ? existing.outflows : []
+    const baseSum = nextInflows.credito + nextInflows.debito + nextInflows.voucher + nextInflows.pix + nextInflows.dinheiro
+    const extraSum = extraInflows.reduce((s, x) => s + (Number(x.amount) || 0), 0)
+    const totalInflows = round2(baseSum + extraSum)
+    const totalOutflows = round2(outflows.reduce((s, x) => s + (Number(x.amount) || 0), 0))
+    const netDay = round2(totalInflows - totalOutflows)
+
+    const curNotes = String(existing?.notes || '')
+    const autoBadge = '[Auto-Conciliado Stone/Rede]'
+    const nextNotes = curNotes.includes(autoBadge) ? curNotes : `${curNotes ? curNotes + ' • ' : ''}${autoBadge}`
+
+    await fsSetDoc(docPath, {
+      id: dt,
+      storeId,
+      date: dt,
+      monthKey: dt.slice(0, 7),
+      inflows: nextInflows,
+      extraInflows,
+      outflows,
+      autoAcquirers: nextAuto,
+      totalInflows,
+      totalOutflows,
+      netDay,
+      notes: nextNotes,
+      updatedBy: 'Conciliação Automática',
+      updatedAtHuman: humanBR,
+      updatedAtMs: Date.now()
+    }, idToken)
+
+    updatedDaysCount += 1
+  }
+
+  const statusSummary = {
+    storeId,
+    lastSyncAtMs: Date.now(),
+    lastSyncHuman: humanBR,
+    lastSyncTimeHM: timeHM,
+    updatedDaysCount,
+    stoneConfigured: Boolean(creds.stoneSecretKey && stoneCode),
+    stoneTxCount: stoneRes?.totalTransactions || 0,
+    stoneError: stoneErr || '',
+    redeConfigured: Boolean(creds.redeClientId && creds.redeClientSecret && redePv),
+    redeTxCount: redeRes?.ok ? (redeRes.totalTransactions || 0) : 0,
+    redeStatus: redeErr || (redeRes?.ok ? 'production_ok' : 'idle')
+  }
+
+  await fsSetDoc(`stores/${storeId}/meta/acquirer_sync_status`, statusSummary, idToken)
+  return { ok: true, ...statusSummary }
+}
+
+// ---------- Leitura IA de Foto da Filipeta / Print ----------
 async function parseAcquirerSlipImage({ imageBase64, mimeType = 'image/jpeg', geminiApiKey }) {
   if (!geminiApiKey) throw new Error('GEMINI_API_KEY não configurada na Vercel.')
   const cleanB64 = String(imageBase64 || '').replace(/^data:[^;]+;base64,/, '').trim()
   if (!cleanB64) throw new Error('Imagem vazia.')
 
-  const todayISO = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
+  const { dateISO: todayISO } = getBrazilNowParts()
   const systemPrompt = `Você é um leitor contábil especialista em comprovantes de fechamento de maquininha (filipeta impressa ou print de tela) da STONE e da REDE (Itaú).
 Extraia os totais de vendas por modalidade da imagem e retorne APENAS um JSON válido neste formato exato:
 {
@@ -420,31 +763,50 @@ export default async function acquirersHandler(req, res) {
 
   if (req.method === 'OPTIONS') return res.status(200).end()
 
-  const envRedeClientId = process.env.REDE_CLIENT_ID || ''
-  const envRedeClientSecret = process.env.REDE_CLIENT_SECRET || ''
-  const envStoneSecret = process.env.STONE_SECRET_KEY || ''
   const geminiApiKey = process.env.GEMINI_API_KEY || ''
 
+  // 0) Cron Automático Diário (06:30 BRT) — concilia cada loja isoladamente!
+  if (req.method === 'GET' && req.query?.cron === 'daily_reconcile') {
+    try {
+      const idToken = await getFirebaseAnonToken()
+      const results = {}
+      for (const sid of ['loja_principal', 'loja_bogados']) {
+        results[sid] = await autoReconcileStore({ storeId: sid, lookbackDays: 6, idToken })
+      }
+      return res.status(200).json({ ok: true, cron: 'daily_reconcile', results })
+    } catch (e) {
+      return res.status(200).json({ ok: false, error: e.message })
+    }
+  }
+
   if (req.method === 'GET') {
+    const queryStoreId = req.query?.storeId || 'loja_principal'
+    const creds = getStoreAcquirerCredentials(queryStoreId)
+
     if (req.query?.testRede === '1') {
+      if (!creds.redeClientId || !creds.redeClientSecret) {
+        return res.status(200).json({ ok: false, hasRedeEnv: false, storeId: queryStoreId })
+      }
       try {
-        const auth = await getRedeAccessToken(envRedeClientId, envRedeClientSecret, 'auto')
+        const auth = await getRedeAccessToken(creds.redeClientId, creds.redeClientSecret, 'auto')
         return res.status(200).json({
           ok: true,
+          storeId: queryStoreId,
           hasRedeEnv: true,
           environment: auth.environment,
           scope: auth.scope
         })
       } catch (e) {
-        return res.status(200).json({ ok: false, error: e.message })
+        return res.status(200).json({ ok: false, storeId: queryStoreId, error: e.message })
       }
     }
 
     return res.status(200).json({
       ok: true,
-      version: 'v5.8-stone-rede',
-      hasRedeCredentials: Boolean(envRedeClientId && envRedeClientSecret),
-      hasStoneCredentials: Boolean(envStoneSecret),
+      version: 'v6.0-auto-reconcile',
+      storeId: queryStoreId,
+      hasRedeCredentials: Boolean(creds.redeClientId && creds.redeClientSecret),
+      hasStoneCredentials: Boolean(creds.stoneSecretKey),
       hasOcrReader: Boolean(geminiApiKey)
     })
   }
@@ -453,21 +815,63 @@ export default async function acquirersHandler(req, res) {
     try {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
       const action = body.action || ''
+      const storeId = body.storeId || 'loja_principal'
+      const creds = getStoreAcquirerCredentials(storeId)
 
-      if (action === 'test_rede') {
-        const cid = body.clientId || envRedeClientId
-        const sec = body.clientSecret || envRedeClientSecret
-        const auth = await getRedeAccessToken(cid, sec, 'auto')
+      // Conciliação Automática ao entrar no sistema (ou botão Atualizar Agora)
+      if (action === 'auto_reconcile') {
+        const result = await autoReconcileStore({
+          storeId,
+          lookbackDays: body.lookbackDays || 5
+        })
+        return res.status(200).json(result)
+      }
+
+      // Ler configuração salva da loja no Firestore
+      if (action === 'get_config') {
+        const idToken = await getFirebaseAnonToken()
+        const [cfg, syncStatus] = await Promise.all([
+          fsGetDoc(`stores/${storeId}/config/acquirers`, idToken),
+          fsGetDoc(`stores/${storeId}/meta/acquirer_sync_status`, idToken)
+        ])
         return res.status(200).json({
           ok: true,
-          environment: auth.environment,
-          scope: auth.scope
+          storeId,
+          hasStoneCredentials: Boolean(creds.stoneSecretKey),
+          hasRedeCredentials: Boolean(creds.redeClientId && creds.redeClientSecret),
+          config: cfg || { stoneCode: '', redePv: '', valueMode: 'gross', autoSyncEnabled: true },
+          syncStatus: syncStatus || null
+        })
+      }
+
+      // Salvar Stone Code / PV Rede da loja na nuvem e já disparar conciliação imediata!
+      if (action === 'save_config') {
+        const idToken = await getFirebaseAnonToken()
+        const { humanBR } = getBrazilNowParts()
+        const cleanStone = String(body.stoneCode || '').replace(/\D/g, '')
+        const cleanPv = String(body.redePv || '').replace(/\D/g, '')
+        const valueMode = body.valueMode === 'net' ? 'net' : 'gross'
+        await fsSetDoc(`stores/${storeId}/config/acquirers`, {
+          storeId,
+          stoneCode: cleanStone,
+          redePv: cleanPv,
+          valueMode,
+          autoSyncEnabled: true,
+          updatedAtHuman: humanBR,
+          updatedAtMs: Date.now()
+        }, idToken)
+
+        const reconcileRes = await autoReconcileStore({ storeId, lookbackDays: 6, idToken })
+        return res.status(200).json({
+          ok: true,
+          saved: true,
+          reconcile: reconcileRes
         })
       }
 
       if (action === 'sync_rede') {
-        const cid = body.clientId || envRedeClientId
-        const sec = body.clientSecret || envRedeClientSecret
+        const cid = body.clientId || creds.redeClientId
+        const sec = body.clientSecret || creds.redeClientSecret
         const result = await fetchRedeSalesByPeriod({
           pv: body.pv,
           startDate: body.startDate,
@@ -479,12 +883,12 @@ export default async function acquirersHandler(req, res) {
       }
 
       if (action === 'sync_stone') {
-        const sk = body.stoneSecretKey || envStoneSecret
+        const sk = body.stoneSecretKey || creds.stoneSecretKey
         const result = await fetchStoneSalesByPeriod({
           stoneCode: body.stoneCode,
           stoneSecretKey: sk,
           startDate: body.startDate,
-          endDate: body.endDate || body.startDate
+          endDate: body.endDate || body.endDate || body.startDate
         })
         return res.status(200).json(result)
       }

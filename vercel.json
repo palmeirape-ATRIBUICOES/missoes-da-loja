@@ -7,6 +7,10 @@
   },
   "crons": [
     {
+      "path": "/api/acquirers?cron=daily_reconcile",
+      "schedule": "30 9 * * *"
+    },
+    {
       "path": "/api/whatsapp?cron=daily_alerts",
       "schedule": "0 11 * * *"
     }

@@ -16,6 +16,7 @@ import Paystubs from './pages/manager/Paystubs'
 import PublicStore from './pages/PublicStore'
 import PermissionsRequest from './components/PermissionsRequest'
 import FinancialAlertsWatcher from './components/FinancialAlertsWatcher'
+import AutoAcquirerReconciler from './components/AutoAcquirerReconciler'
 import LabelsGenerator from './pages/manager/LabelsGenerator'
 import CustomerRegister from './pages/customer/CustomerRegister'
 import CustomerLogin from './pages/customer/CustomerLogin'
@@ -127,6 +128,7 @@ function AppRoutes() {
     <StoreProvider key={`store_${storeId}`}>
       <PermissionsRequest />
       <FinancialAlertsWatcher />
+      <AutoAcquirerReconciler />
       <Routes>
         <Route path="/pdv" element={<PDVRoute />} />
         <Route path="/gerente" element={isManager ? <ManagerDashboard /> : <Navigate to="/funcionario" />} />
@@ -159,7 +161,7 @@ function AppRoutes() {
 
 export default function App() {
   useEffect(() => {
-    const CURRENT_VERSION = 'v5.5'
+    const CURRENT_VERSION = 'v6.0'
     const storedVersion = localStorage.getItem('mdl_app_version')
     if (storedVersion !== CURRENT_VERSION) {
       const clearCaches = async () => {

@@ -187,21 +187,46 @@ export default function AcquirerIntegrationModal({
   async function checkServerRedeStatus() {
     setTestingRede(true)
     try {
-      const [r1, r2] = await Promise.all([
-        fetch(`${API_ACQUIRERS_URL}?testRede=1&_t=${Date.now()}`),
-        fetch(`${API_ACQUIRERS_URL}?_t=${Date.now()}`)
+      const [r1, rCfg] = await Promise.all([
+        fetch(`${API_ACQUIRERS_URL}?testRede=1&storeId=${encodeURIComponent(storeId)}&_t=${Date.now()}`),
+        fetch(API_ACQUIRERS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'get_config', storeId })
+        })
       ])
       const j1 = await r1.json()
-      const j2 = await r2.json()
+      const jCfg = await rCfg.json()
       setRedeHealth(j1)
-      if (typeof j2.hasStoneCredentials === 'boolean') {
-        setServerHasStoneKey(j2.hasStoneCredentials)
+      if (typeof jCfg.hasStoneCredentials === 'boolean') {
+        setServerHasStoneKey(jCfg.hasStoneCredentials)
+      }
+      if (jCfg?.config) {
+        if (jCfg.config.stoneCode) setStoneCode(jCfg.config.stoneCode)
+        if (jCfg.config.redePv) setRedePv(jCfg.config.redePv)
+        if (jCfg.config.valueMode) setValueMode(jCfg.config.valueMode)
       }
     } catch {
       setRedeHealth(null)
     } finally {
       setTestingRede(false)
     }
+  }
+
+  async function persistCloudIdentifiers(nextStoneCode, nextRedePv, nextMode = valueMode) {
+    try {
+      await fetch(API_ACQUIRERS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save_config',
+          storeId,
+          stoneCode: nextStoneCode ?? stoneCode,
+          redePv: nextRedePv ?? redePv,
+          valueMode: nextMode
+        })
+      })
+    } catch {}
   }
 
   async function handleSyncRede() {
@@ -211,6 +236,7 @@ export default function AcquirerIntegrationModal({
       return
     }
     saveLocalConfig({ redePv: cleanPv })
+    persistCloudIdentifiers(stoneCode, cleanPv, valueMode)
     setSyncing(true)
     setInfoBanner('')
     try {
@@ -259,6 +285,7 @@ export default function AcquirerIntegrationModal({
       return
     }
     saveLocalConfig({ stoneCode: cleanStone, stoneSecretKey: stoneSecretKey.trim() })
+    persistCloudIdentifiers(cleanStone, redePv, valueMode)
     setSyncing(true)
     try {
       const r = await fetch(API_ACQUIRERS_URL, {

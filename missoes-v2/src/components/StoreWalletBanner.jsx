@@ -4,12 +4,17 @@ import { useStore } from '../hooks/useStore'
 import {
   computeMonthSummary,
   displayCurrency,
+  formatDateBR,
   formatMonthLabel,
+  localDateISO,
   localMonthISO,
   parseMoneyInput,
   shiftMonthISO
 } from '../utils/financeUtils'
 import { formatCurrency } from '../utils/constants'
+import { triggerAcquirerAutoReconcile } from './AutoAcquirerReconciler'
+
+const API_ACQUIRERS_URL = 'https://missoes-da-loja.vercel.app/api/acquirers'
 
 export default function StoreWalletBanner({
   selectedMonth,
@@ -90,6 +95,68 @@ export default function StoreWalletBanner({
   const [notesInput, setNotesInput] = useState('')
   const [statusInput, setStatusInput] = useState('open')
   const [savingMonth, setSavingMonth] = useState(false)
+
+  // Live Auto-Conciliação + Saldo Atual de Hoje
+  const todayISO = localDateISO()
+  const todayMetrics = useMemo(() => {
+    const dayDoc = (financeDaysAll || []).find(d => d.date === todayISO) || null
+    const dayPay = (financePayrollAll || []).filter(p => p.date === todayISO)
+    const inflows = Number(dayDoc?.totalInflows) || 0
+    const opOut = Number(dayDoc?.totalOutflows) || 0
+    const payOut = dayPay.reduce((s, x) => s + (Number(x.amount) || 0), 0)
+    const totalOut = opOut + payOut
+    return {
+      inflows,
+      totalOut,
+      net: Math.round((inflows - totalOut) * 100) / 100
+    }
+  }, [financeDaysAll, financePayrollAll, todayISO])
+
+  const [syncState, setSyncState] = useState(() => {
+    try { return window.__mdlAcquirerSync?.[storeId] || null } catch { return null }
+  })
+  const [quickStoneCode, setQuickStoneCode] = useState('')
+  const [quickRedePv, setQuickRedePv] = useState('')
+  const [savingQuickCfg, setSavingQuickCfg] = useState(false)
+
+  useEffect(() => {
+    try { setSyncState(window.__mdlAcquirerSync?.[storeId] || null) } catch {}
+    const onSync = (ev) => {
+      if (!ev?.detail?.storeId || ev.detail.storeId === storeId) {
+        setSyncState(ev.detail)
+      }
+    }
+    window.addEventListener('mdl_acquirer_sync_update', onSync)
+    return () => window.removeEventListener('mdl_acquirer_sync_update', onSync)
+  }, [storeId])
+
+  async function handleSaveQuickAcquirerConfig(e) {
+    e?.preventDefault?.()
+    const cleanStone = quickStoneCode.replace(/\D/g, '')
+    const cleanPv = quickRedePv.replace(/\D/g, '')
+    if (!cleanStone && !cleanPv) return
+    setSavingQuickCfg(true)
+    try {
+      await fetch(API_ACQUIRERS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save_config',
+          storeId,
+          stoneCode: cleanStone,
+          redePv: cleanPv,
+          valueMode: 'gross'
+        })
+      })
+      setQuickStoneCode('')
+      setQuickRedePv('')
+      await triggerAcquirerAutoReconcile(storeId, 6)
+    } catch (err) {
+      console.error('Erro ao salvar config automática:', err)
+    } finally {
+      setSavingQuickCfg(false)
+    }
+  }
 
   if (!isManager) return null
 
@@ -302,6 +369,85 @@ export default function StoreWalletBanner({
                 </span>
               )}
             </div>
+
+            {/* Saldo Atual de Hoje + Status de Auto-Conciliação ao Entrar */}
+            <div className="mt-2.5 inline-flex items-center gap-2 flex-wrap bg-black/25 border border-white/10 rounded-xl px-3 py-1.5 text-xs">
+              <span className="font-bold text-slate-200">
+                📅 Saldo Atual de Hoje ({formatDateBR(todayISO).slice(0, 5)}):{' '}
+                <strong className={todayMetrics.net >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                  {todayMetrics.net >= 0 && !valuesHidden ? '+' : ''}
+                  {displayCurrency(todayMetrics.net, valuesHidden)}
+                </strong>
+              </span>
+              {!valuesHidden && (todayMetrics.inflows > 0 || todayMetrics.totalOut > 0) && (
+                <span className="text-[11px] text-slate-300">
+                  (🟢 {formatCurrency(todayMetrics.inflows)} • 🔴 {formatCurrency(todayMetrics.totalOut)})
+                </span>
+              )}
+              <span className="text-white/25">|</span>
+              {syncState?.syncing ? (
+                <span className="text-[11px] font-bold text-amber-300 animate-pulse">
+                  🔄 Conciliando Stone & Rede...
+                </span>
+              ) : syncState?.result?.lastSyncTimeHM ? (
+                <button
+                  type="button"
+                  onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
+                  title="Clique para forçar nova conciliação agora"
+                  className="text-[11px] font-bold text-emerald-300 hover:underline cursor-pointer flex items-center gap-1"
+                >
+                  <span>⚡ Conciliado às {syncState.result.lastSyncTimeHM}</span>
+                  <span>↻</span>
+                </button>
+              ) : syncState?.result?.skipped ? (
+                <span className="text-[11px] text-slate-400">
+                  🔒 Isolado (aguardando chaves desta unidade)
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
+                  className="text-[11px] font-bold text-sky-300 hover:underline cursor-pointer"
+                >
+                  🔄 Conciliar Agora
+                </button>
+              )}
+            </div>
+
+            {/* Ativação Única (aparece 1 única vez se a loja já tem chave na Vercel mas ainda não gravou o Stone Code na nuvem) */}
+            {syncState?.result?.needsIdentifierSetup && (
+              <form
+                onSubmit={handleSaveQuickAcquirerConfig}
+                className="mt-2.5 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex flex-wrap items-center gap-2 text-xs"
+              >
+                <span className="font-bold text-emerald-200">
+                  ⚡ Ative 1 única vez a conciliação automática diária ({store?.shortName}):
+                </span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  placeholder="Stone Code (9 dígitos)"
+                  value={quickStoneCode}
+                  onChange={e => setQuickStoneCode(e.target.value)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-white/20 text-white text-xs font-bold w-40 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  placeholder="PV Rede (opcional)"
+                  value={quickRedePv}
+                  onChange={e => setQuickRedePv(e.target.value)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-white/20 text-white text-xs font-bold w-36 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={savingQuickCfg}
+                  className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
+                >
+                  {savingQuickCfg ? 'Ativando...' : 'Ativar Automático 24h'}
+                </button>
+              </form>
+            )}
           </div>
 
           {/* Breakdown Mini Cards */}
