@@ -403,20 +403,60 @@ export default function AcquirerIntegrationModal({
     onClose()
   }
 
+  async function handleRequestRedeOptIn() {
+    const cleanPv = redePv.replace(/\D/g, '')
+    if (!cleanPv) {
+      toast.error(`Informe o Número PV da Rede da unidade ${storeName}.`)
+      return
+    }
+    setSyncing(true)
+    try {
+      const r = await fetch(API_ACQUIRERS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'rede_optin',
+          storeId,
+          pv: cleanPv
+        })
+      })
+      const j = await r.json()
+      if (!j.ok) {
+        setInfoBanner(j.message || j.error || 'Aguardando chaves de Produção da Rede.')
+        toast(j.message || j.error || 'Aguardando chaves de Produção.', { icon: '🔑', duration: 5000 })
+        return
+      }
+      setInfoBanner(j.message)
+      toast.success(j.message, { duration: 6000 })
+    } catch (err) {
+      toast.error(err.message || 'Erro ao solicitar Opt-in.')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   function copyRedeProductionEmail() {
     const emailBody = [
-      'Assunto: Solicitação de Credenciais de Produção — API Gestão de Vendas (Projeto: Missoes da Loja)',
+      'Olá, Silmara / Equipe Rede! (Ref. Atend: 01077355 | CRM: 0581297)',
       '',
-      'Olá, equipe Rede!',
-      'Já criei e homologuei meu projeto "Missoes da Loja" no Portal do Desenvolvedor da Rede.',
-      'Solicito a emissão das credenciais (client_id e client_secret) de PRODUÇÃO para a API de Gestão de Vendas dos meus estabelecimentos:',
-      `- Estabelecimento (${storeName}): CNPJ [PREENCHER CNPJ] | Nº PV Rede: ${redePv || '[PREENCHER PV]'}`,
-      '- Responsável: Thiago | Contato: (21) 96442-2488',
-      '- Finalidade: Conciliação automática de vendas no nosso sistema interno.'
+      'Já concluí os testes das APIs em ambiente de Sandbox e envio abaixo todos os dados solicitados na 2ª Etapa para liberação das Credenciais de Produção:',
+      '',
+      '• Nome da Empresa/Organização: MANA PANIFICADORA',
+      '• CNPJ da Empresa/Organização: 31.269.546/0001-76',
+      `• Nº PV Rede do Estabelecimento: ${redePv || '100836682'}`,
+      '• E-mail da Empresa/Organização: thiagopalmeira@live.com',
+      '• Telefone da Empresa/Organização: (21) 96442-2488',
+      '• Segmento da Empresa/Organização: Estabelecimento Comercial Próprio / Varejo Alimentício (conciliação em sistema próprio)',
+      '• Seu nome: Thiago Palmeira',
+      '• Seu e-mail: thiagopalmeira@live.com',
+      '• API(s) que deseja acessar: API Gestão de Acessos e API Gestão de Vendas',
+      '• E-mail utilizado no login do Portal do Desenvolvedor: thiagopalmeira@live.com',
+      '',
+      'Aguardo as credenciais de produção para realizar o Opt-in no portal. Muito obrigado!'
     ].join('\n')
     navigator.clipboard?.writeText(emailBody)
     setCopiedEmail(true)
-    toast.success('Texto do e-mail copiado! Envie para ecommerce@userede.com.br')
+    toast.success('Resposta completa copiada! Basta responder o e-mail da Silmara.')
     setTimeout(() => setCopiedEmail(false), 3000)
   }
 
@@ -539,13 +579,32 @@ export default function AcquirerIntegrationModal({
                 </div>
               </div>
 
+              {redeHealth?.environment === 'production' && (
+                <div className="p-3.5 rounded-2xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 space-y-2">
+                  <div className="font-extrabold">
+                    🔓 Etapa Única de Opt-in (Exigida pela Rede na 1ª vez em Produção):
+                  </div>
+                  <p className="text-indigo-900">
+                    Clique abaixo para enviar o pedido de Opt-in para o PV <strong>{redePv || '100836682'}</strong>. Depois (em até 1h), entre no Portal Rede → <em>Ícone da Loja → Minha Rede → PV {redePv || '100836682'} → Conciliação → Compartilhar</em>.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={handleRequestRedeOptIn}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs cursor-pointer"
+                  >
+                    🔓 Enviar Solicitação de Opt-in ao PV {redePv || '100836682'}
+                  </button>
+                </div>
+              )}
+
               {redeHealth?.environment === 'sandbox' && (
                 <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-2">
                   <div className="font-extrabold">
-                    📬 Falta só 1 e-mail para a Rede virar sua chave de Sandbox para Produção Real:
+                    📬 Resposta pronta para o atendimento da Silmara (Atend: 01077355):
                   </div>
                   <p className="text-amber-900">
-                    Seu projeto <strong>Missoes da Loja</strong> já está 100% conectado e homologado! Envie o pedido abaixo para <strong>ecommerce@userede.com.br</strong> para eles liberarem a chave das suas vendas reais. Enquanto eles respondem, você já pode usar a aba <strong>📸 Foto Filipeta / CSV</strong> acima agora mesmo!
+                    A Rede pediu os 9 itens cadastrais + incluir a <strong>API Gestão de Acessos</strong> junto com a <strong>API Gestão de Vendas</strong>. Clique abaixo para copiar a resposta 100% preenchida e responda o e-mail dela!
                   </p>
                   {infoBanner && (
                     <div className="p-2.5 rounded-xl bg-white border border-amber-300 text-amber-900 font-semibold">
@@ -557,7 +616,7 @@ export default function AcquirerIntegrationModal({
                     onClick={copyRedeProductionEmail}
                     className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs cursor-pointer"
                   >
-                    {copiedEmail ? '✅ Texto Copiado!' : '📋 Copiar E-mail Pronto para ecommerce@userede.com.br'}
+                    {copiedEmail ? '✅ Resposta Copiada!' : '📋 Copiar Resposta Preenchida para a Rede'}
                   </button>
                 </div>
               )}

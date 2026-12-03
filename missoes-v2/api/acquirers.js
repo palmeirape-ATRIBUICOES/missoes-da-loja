@@ -54,7 +54,9 @@ export function getStoreAcquirerCredentials(storeId) {
       storeId: 'loja_principal',
       stoneSecretKey: process.env.STONE_SECRET_KEY_MANA || process.env.STONE_SECRET_KEY || '',
       redeClientId: process.env.REDE_CLIENT_ID_MANA || process.env.REDE_CLIENT_ID || '',
-      redeClientSecret: process.env.REDE_CLIENT_SECRET_MANA || process.env.REDE_CLIENT_SECRET || ''
+      redeClientSecret: process.env.REDE_CLIENT_SECRET_MANA || process.env.REDE_CLIENT_SECRET || '',
+      redeUsername: process.env.REDE_USERNAME_MANA || '',
+      redePassword: process.env.REDE_PASSWORD_MANA || ''
     }
   }
   if (storeId === 'loja_bogados') {
@@ -62,7 +64,9 @@ export function getStoreAcquirerCredentials(storeId) {
       storeId: 'loja_bogados',
       stoneSecretKey: process.env.STONE_SECRET_KEY_BOGADOS || '',
       redeClientId: process.env.REDE_CLIENT_ID_BOGADOS || '',
-      redeClientSecret: process.env.REDE_CLIENT_SECRET_BOGADOS || ''
+      redeClientSecret: process.env.REDE_CLIENT_SECRET_BOGADOS || '',
+      redeUsername: process.env.REDE_USERNAME_BOGADOS || '',
+      redePassword: process.env.REDE_PASSWORD_BOGADOS || ''
     }
   }
   if (storeId === 'loja_bar') {
@@ -70,10 +74,12 @@ export function getStoreAcquirerCredentials(storeId) {
       storeId: 'loja_bar',
       stoneSecretKey: process.env.STONE_SECRET_KEY_BAR || '',
       redeClientId: process.env.REDE_CLIENT_ID_BAR || '',
-      redeClientSecret: process.env.REDE_CLIENT_SECRET_BAR || ''
+      redeClientSecret: process.env.REDE_CLIENT_SECRET_BAR || '',
+      redeUsername: process.env.REDE_USERNAME_BAR || '',
+      redePassword: process.env.REDE_PASSWORD_BAR || ''
     }
   }
-  return { storeId: storeId || 'unknown', stoneSecretKey: '', redeClientId: '', redeClientSecret: '' }
+  return { storeId: storeId || 'unknown', stoneSecretKey: '', redeClientId: '', redeClientSecret: '', redeUsername: '', redePassword: '' }
 }
 
 // ---------- Firestore REST Helpers ----------
@@ -199,8 +205,8 @@ function mapStoneAccountType(accType = '', brandCode = '') {
   return classifyModality(accType, brandCode)
 }
 
-// ---------- Autenticação OAuth2 Rede ----------
-async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto') {
+// ---------- Autenticação OAuth2 Rede (Suporta client_credentials E password grant de Produção) ----------
+async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto', redeUsername = '', redePassword = '') {
   const cid = String(clientId || '').trim()
   const sec = String(clientSecret || '').trim()
   if (!cid || !sec) {
@@ -217,16 +223,31 @@ async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto')
           { env: 'sandbox', url: REDE_SANDBOX_BASE }
         ]
 
+  const tokenAttempts = []
+  for (const b of bases) {
+    if (redeUsername && redePassword) {
+      const pwBody = new URLSearchParams({
+        grant_type: 'password',
+        username: redeUsername,
+        password: redePassword
+      }).toString()
+      tokenAttempts.push({ ...b, path: '/oauth/token', body: pwBody })
+      tokenAttempts.push({ ...b, path: '/oauth2/token', body: pwBody })
+    }
+    tokenAttempts.push({ ...b, path: '/oauth2/token', body: 'grant_type=client_credentials' })
+    tokenAttempts.push({ ...b, path: '/oauth/token', body: 'grant_type=client_credentials' })
+  }
+
   let lastErr = ''
-  for (const candidate of bases) {
+  for (const candidate of tokenAttempts) {
     try {
-      const resp = await fetch(`${candidate.url}/oauth2/token`, {
+      const resp = await fetch(`${candidate.url}${candidate.path}`, {
         method: 'POST',
         headers: {
           Authorization: `Basic ${basic}`,
           'Content-Type': 'application/x-www-form-urlencoded'
         },
-        body: 'grant_type=client_credentials'
+        body: candidate.body
       })
       const text = await resp.text()
       let data = {}
@@ -235,8 +256,11 @@ async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto')
       if (resp.ok && data.access_token) {
         let scope = data.scope || ''
         try {
-          const jwtPayload = JSON.parse(Buffer.from(data.access_token.split('.')[1], 'base64').toString('utf8'))
-          scope = jwtPayload.scope || scope
+          const parts = data.access_token.split('.')
+          if (parts.length >= 2) {
+            const jwtPayload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'))
+            scope = jwtPayload.scope || scope
+          }
         } catch {}
         return {
           ok: true,
@@ -255,14 +279,68 @@ async function getRedeAccessToken(clientId, clientSecret, preferredEnv = 'auto')
   throw new Error(`Falha na autenticação OAuth2 Rede — ${lastErr}`)
 }
 
+// ---------- Solicitação de Opt-in de Extrato (API Gestão de Acessos da Rede) ----------
+async function requestRedeStatementOptIn({ pv, clientId, clientSecret, redeUsername, redePassword }) {
+  const cleanPv = String(pv || '').replace(/\D/g, '')
+  if (!cleanPv) throw new Error('Informe o Número PV da Rede para enviar o pedido de Opt-in.')
+
+  const auth = await getRedeAccessToken(clientId, clientSecret, 'auto', redeUsername, redePassword)
+  if (auth.environment === 'sandbox') {
+    return {
+      ok: false,
+      environment: 'sandbox',
+      needsProductionKeys: true,
+      message:
+        'Suas chaves atuais na Vercel ainda são de Sandbox. Responda o e-mail da Silmara (Atend: 01077355) com os dados preenchidos abaixo; assim que ela enviar as chaves de Produção, clique aqui para disparar o Opt-in no PV ' +
+        cleanPv +
+        '!'
+    }
+  }
+
+  const candidateRoutes = [
+    '/partner/v1/organizations/requests/features/merchant-statement',
+    '/access-management/v1/statement-access-requests',
+    '/merchant-statement/v1/access-requests'
+  ]
+
+  let lastMsg = ''
+  for (const route of candidateRoutes) {
+    const resp = await fetch(`${auth.baseUrl}${route}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Content-Type': 'application/json; charset=utf-8',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({ requestCompanyNumber: Number(cleanPv) })
+    })
+    const txt = await resp.text()
+    if (resp.status === 200 || resp.status === 201 || resp.status === 202) {
+      let data = {}
+      try { data = JSON.parse(txt) } catch {}
+      return {
+        ok: true,
+        environment: auth.environment,
+        pv: cleanPv,
+        requestId: data.requestId || data.id || '',
+        status: data.status || 'PENDING',
+        message: `Opt-in enviado com sucesso para o PV ${cleanPv}! Em até 1h, acesse o Portal Rede -> Minha Rede -> PV ${cleanPv} -> Conciliação -> clique em "Compartilhar".`
+      }
+    }
+    lastMsg = `HTTP ${resp.status}: ${txt.slice(0, 180)}`
+  }
+
+  throw new Error(`Não foi possível registrar o Opt-in (${lastMsg})`)
+}
+
 // ---------- Consulta Vendas Rede (API Gestão de Vendas) ----------
-async function fetchRedeSalesByPeriod({ pv, startDate, endDate, clientId, clientSecret }) {
+async function fetchRedeSalesByPeriod({ pv, startDate, endDate, clientId, clientSecret, redeUsername = '', redePassword = '' }) {
   const cleanPv = String(pv || '').replace(/\D/g, '')
   if (!cleanPv) {
     throw new Error('Informe o Número PV (Filiação Rede) desta loja.')
   }
 
-  const auth = await getRedeAccessToken(clientId, clientSecret, 'auto')
+  const auth = await getRedeAccessToken(clientId, clientSecret, 'auto', redeUsername, redePassword)
   const params = new URLSearchParams({
     parentCompanyNumber: cleanPv,
     subsidiaries: cleanPv,
@@ -557,7 +635,9 @@ export async function autoReconcileStore({ storeId, lookbackDays = 5, idToken: e
             startDate,
             endDate,
             clientId: creds.redeClientId,
-            clientSecret: creds.redeClientSecret
+            clientSecret: creds.redeClientSecret,
+            redeUsername: creds.redeUsername,
+            redePassword: creds.redePassword
           })
           if (redeRes && !redeRes.ok) {
             redeErr = redeRes.environment === 'sandbox' ? 'sandbox_homologated' : (redeRes.message || 'erro_rede')
@@ -799,7 +879,13 @@ export default async function acquirersHandler(req, res) {
         return res.status(200).json({ ok: false, hasRedeEnv: false, storeId: queryStoreId })
       }
       try {
-        const auth = await getRedeAccessToken(creds.redeClientId, creds.redeClientSecret, 'auto')
+        const auth = await getRedeAccessToken(
+          creds.redeClientId,
+          creds.redeClientSecret,
+          'auto',
+          creds.redeUsername,
+          creds.redePassword
+        )
         return res.status(200).json({
           ok: true,
           storeId: queryStoreId,
@@ -880,6 +966,19 @@ export default async function acquirersHandler(req, res) {
         })
       }
 
+      if (action === 'rede_optin') {
+        const cid = body.clientId || creds.redeClientId
+        const sec = body.clientSecret || creds.redeClientSecret
+        const result = await requestRedeStatementOptIn({
+          pv: body.pv,
+          clientId: cid,
+          clientSecret: sec,
+          redeUsername: creds.redeUsername,
+          redePassword: creds.redePassword
+        })
+        return res.status(200).json(result)
+      }
+
       if (action === 'sync_rede') {
         const cid = body.clientId || creds.redeClientId
         const sec = body.clientSecret || creds.redeClientSecret
@@ -888,7 +987,9 @@ export default async function acquirersHandler(req, res) {
           startDate: body.startDate,
           endDate: body.endDate || body.startDate,
           clientId: cid,
-          clientSecret: sec
+          clientSecret: sec,
+          redeUsername: creds.redeUsername,
+          redePassword: creds.redePassword
         })
         return res.status(200).json(result)
       }
