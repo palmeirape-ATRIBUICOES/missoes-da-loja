@@ -452,9 +452,9 @@ export default function StoreWalletBanner({
           </div>
         </div>
 
-        {/* Main Wallet Balance & Quick Actions */}
+        {/* Main Wallet Balance (Left) + 4 Spacious Breakdown Cards (Right) */}
         <div className="mt-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
+          <div className="min-w-0 lg:shrink-0">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               Saldo Disponível em Caixa ({formatMonthLabel(activeMonth)})
             </div>
@@ -475,145 +475,144 @@ export default function StoreWalletBanner({
                 </span>
               )}
             </div>
-
-            {/* Saldo Atual do Dia + Resumo Stone & Rede + Botão Janela das Maquininhas */}
-            <div className="mt-2.5 flex items-center gap-2 flex-wrap">
-              <div className="inline-flex items-center gap-2 flex-wrap bg-black/25 border border-white/10 rounded-xl px-3 py-1.5 text-xs">
-                <span className="font-bold text-slate-200">
-                  📅 Saldo do Dia ({formatDateBR(activeDayISO).slice(0, 5)}):{' '}
-                  <strong className={todayMetrics.net >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
-                    {todayMetrics.net >= 0 && !valuesHidden ? '+' : ''}
-                    {displayCurrency(todayMetrics.net, valuesHidden)}
-                  </strong>
-                </span>
-                {!valuesHidden && (todayMetrics.inflows > 0 || todayMetrics.totalOut > 0) && (
-                  <span className="text-[11px] text-slate-300">
-                    (🟢 {formatCurrency(todayMetrics.inflows)} • 🔴 {formatCurrency(todayMetrics.totalOut)})
-                  </span>
-                )}
-                <span className="text-white/25">|</span>
-                {syncState?.syncing ? (
-                  <span className="text-[11px] font-bold text-amber-300 animate-pulse">
-                    🔄 Conciliando Stone & Rede...
-                  </span>
-                ) : syncState?.result?.lastSyncTimeHM ? (
-                  <button
-                    type="button"
-                    onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
-                    title="Clique para forçar nova conciliação agora"
-                    className="text-[11px] font-bold text-emerald-300 hover:underline cursor-pointer flex items-center gap-1"
-                  >
-                    <span>⚡ Conciliado às {syncState.result.lastSyncTimeHM}</span>
-                    <span>↻</span>
-                  </button>
-                ) : syncState?.result?.skipped ? (
-                  <span className="text-[11px] text-slate-400">
-                    🔒 Isolado (aguardando chaves desta unidade)
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
-                    className="text-[11px] font-bold text-sky-300 hover:underline cursor-pointer"
-                  >
-                    🔄 Conciliar Agora
-                  </button>
-                )}
-              </div>
-
-              {/* Pílula clicável com valores conciliados da Stone e da Rede -> abre a janela detalhada! */}
-              <button
-                type="button"
-                onClick={() => {
-                  setMachineModalDate(activeDayISO)
-                  setShowMachinesModal(true)
-                }}
-                title="Clique para abrir a janela detalhada da Stone e da Rede neste dia"
-                className="inline-flex items-center gap-2 flex-wrap bg-white/10 hover:bg-white/20 border border-white/20 rounded-xl px-3 py-1.5 text-xs cursor-pointer transition shadow-xs"
-              >
-                <span className="text-sm">📠</span>
-                <span className="font-bold text-emerald-300">
-                  Stone: {displayCurrency(activeDayMachines.stone.grossTotal, valuesHidden)}
-                </span>
-                <span className="text-white/30">•</span>
-                <span className="font-bold text-orange-300">
-                  Rede: {displayCurrency(activeDayMachines.rede.grossTotal, valuesHidden)}
-                </span>
-                {activeDayMachines.combinedGross === 0 && latestClosedMachines && latestClosedMachines.date !== activeDayISO && !valuesHidden && (
-                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">
-                    Últ. fechado ({formatDateBR(latestClosedMachines.date).slice(0, 5)}): {formatCurrency(latestClosedMachines.combinedGross)}
-                  </span>
-                )}
-                <span className="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-white/15 text-white">
-                  Ver Detalhes ↗
-                </span>
-              </button>
-            </div>
-
-            {/* Ativação Única (aparece 1 única vez se a loja já tem chave na Vercel mas ainda não gravou o Stone Code na nuvem) */}
-            {syncState?.result?.needsIdentifierSetup && (
-              <form
-                onSubmit={handleSaveQuickAcquirerConfig}
-                className="mt-2.5 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex flex-wrap items-center gap-2 text-xs"
-              >
-                <span className="font-bold text-emerald-200">
-                  ⚡ Ative 1 única vez a conciliação automática diária ({store?.shortName}):
-                </span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  placeholder="Stone Code (9 dígitos)"
-                  value={quickStoneCode}
-                  onChange={e => setQuickStoneCode(e.target.value)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-white/20 text-white text-xs font-bold w-40 focus:outline-none"
-                />
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  placeholder="PV Rede (opcional)"
-                  value={quickRedePv}
-                  onChange={e => setQuickRedePv(e.target.value)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-white/20 text-white text-xs font-bold w-36 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={savingQuickCfg}
-                  className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
-                >
-                  {savingQuickCfg ? 'Ativando...' : 'Ativar Automático 24h'}
-                </button>
-              </form>
-            )}
           </div>
 
-          {/* Breakdown Mini Cards */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1 lg:max-w-2xl">
-            <div className="bg-white/5 border border-white/10 rounded-xl p-2.5">
-              <div className="text-[10px] text-slate-400 font-semibold uppercase">Abertura Mês</div>
-              <div className="text-xs sm:text-sm font-bold text-slate-100 mt-0.5 truncate">
+          {/* Breakdown Mini Cards — largura garantida sem esmagar textos nem valores */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 w-full lg:w-auto lg:min-w-[540px] xl:min-w-[600px]">
+            <div className="bg-white/5 border border-white/10 rounded-2xl px-3.5 py-2.5 min-w-0 overflow-hidden">
+              <div className="text-[10px] text-slate-400 font-bold uppercase truncate">Abertura Mês</div>
+              <div className="text-xs sm:text-sm font-extrabold text-slate-100 mt-1 whitespace-nowrap">
                 {displayCurrency(summary.openingBalance, valuesHidden)}
               </div>
             </div>
-            <div className="bg-emerald-500/10 border border-emerald-400/20 rounded-xl p-2.5">
-              <div className="text-[10px] text-emerald-300 font-semibold uppercase">+ Entradas</div>
-              <div className="text-xs sm:text-sm font-bold text-emerald-300 mt-0.5 truncate">
+            <div className="bg-emerald-500/10 border border-emerald-400/20 rounded-2xl px-3.5 py-2.5 min-w-0 overflow-hidden">
+              <div className="text-[10px] text-emerald-300 font-bold uppercase truncate">+ Entradas</div>
+              <div className="text-xs sm:text-sm font-extrabold text-emerald-300 mt-1 whitespace-nowrap">
                 {displayCurrency(summary.totalInflows, valuesHidden)}
               </div>
             </div>
-            <div className="bg-rose-500/10 border border-rose-400/20 rounded-xl p-2.5">
-              <div className="text-[10px] text-rose-300 font-semibold uppercase">- Despesas Dia</div>
-              <div className="text-xs sm:text-sm font-bold text-rose-300 mt-0.5 truncate">
+            <div className="bg-rose-500/10 border border-rose-400/20 rounded-2xl px-3.5 py-2.5 min-w-0 overflow-hidden">
+              <div className="text-[10px] text-rose-300 font-bold uppercase truncate">- Despesas Dia</div>
+              <div className="text-xs sm:text-sm font-extrabold text-rose-300 mt-1 whitespace-nowrap">
                 {displayCurrency(summary.totalOperationalOutflows, valuesHidden)}
               </div>
             </div>
-            <div className="bg-amber-500/10 border border-amber-400/20 rounded-xl p-2.5">
-              <div className="text-[10px] text-amber-300 font-semibold uppercase">- Funcionários</div>
-              <div className="text-xs sm:text-sm font-bold text-amber-200 mt-0.5 truncate">
+            <div className="bg-amber-500/10 border border-amber-400/20 rounded-2xl px-3.5 py-2.5 min-w-0 overflow-hidden">
+              <div className="text-[10px] text-amber-300 font-bold uppercase truncate">- Funcionários</div>
+              <div className="text-xs sm:text-sm font-extrabold text-amber-200 mt-1 whitespace-nowrap">
                 {displayCurrency(summary.totalPayroll, valuesHidden)}
               </div>
             </div>
           </div>
         </div>
+
+        {/* Faixa Dedicada Largura Total: Saldo do Dia + Valores Conciliados Stone & Rede */}
+        <div className="mt-3 pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-2 flex-wrap bg-black/25 border border-white/10 rounded-xl px-3 py-1.5 text-xs">
+            <span className="font-bold text-slate-200">
+              📅 Saldo do Dia ({formatDateBR(activeDayISO).slice(0, 5)}):{' '}
+              <strong className={todayMetrics.net >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                {todayMetrics.net >= 0 && !valuesHidden ? '+' : ''}
+                {displayCurrency(todayMetrics.net, valuesHidden)}
+              </strong>
+            </span>
+            {!valuesHidden && (todayMetrics.inflows > 0 || todayMetrics.totalOut > 0) && (
+              <span className="text-[11px] text-slate-300">
+                (🟢 {formatCurrency(todayMetrics.inflows)} • 🔴 {formatCurrency(todayMetrics.totalOut)})
+              </span>
+            )}
+            <span className="text-white/25">|</span>
+            {syncState?.syncing ? (
+              <span className="text-[11px] font-bold text-amber-300 animate-pulse">
+                🔄 Conciliando Stone & Rede...
+              </span>
+            ) : syncState?.result?.lastSyncTimeHM ? (
+              <button
+                type="button"
+                onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
+                title="Clique para forçar nova conciliação agora"
+                className="text-[11px] font-bold text-emerald-300 hover:underline cursor-pointer flex items-center gap-1"
+              >
+                <span>⚡ Conciliado às {syncState.result.lastSyncTimeHM}</span>
+                <span>↻</span>
+              </button>
+            ) : syncState?.result?.skipped ? (
+              <span className="text-[11px] text-slate-400">
+                🔒 Isolado (aguardando chaves desta unidade)
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
+                className="text-[11px] font-bold text-sky-300 hover:underline cursor-pointer"
+              >
+                🔄 Conciliar Agora
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMachineModalDate(activeDayISO)
+              setShowMachinesModal(true)
+            }}
+            title="Clique para abrir a janela detalhada da Stone e da Rede neste dia"
+            className="inline-flex items-center gap-2 flex-wrap bg-white/10 hover:bg-white/20 border border-white/20 rounded-xl px-3 py-1.5 text-xs cursor-pointer transition shadow-xs"
+          >
+            <span>📠</span>
+            <span className="font-bold text-emerald-300">
+              Stone: {displayCurrency(activeDayMachines.stone.grossTotal, valuesHidden)}
+            </span>
+            <span className="text-white/30">•</span>
+            <span className="font-bold text-orange-300">
+              Rede: {displayCurrency(activeDayMachines.rede.grossTotal, valuesHidden)}
+            </span>
+            {activeDayMachines.combinedGross === 0 && latestClosedMachines && latestClosedMachines.date !== activeDayISO && !valuesHidden && (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-lg bg-emerald-500/20 text-emerald-200">
+                Últ. fechado ({formatDateBR(latestClosedMachines.date).slice(0, 5)}): {formatCurrency(latestClosedMachines.combinedGross)}
+              </span>
+            )}
+            <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-lg bg-white/15 text-white">
+              Ver Detalhes ↗
+            </span>
+          </button>
+        </div>
+
+        {/* Ativação Única (aparece 1 única vez se a loja já tem chave na Vercel mas ainda não gravou o Stone Code na nuvem) */}
+        {syncState?.result?.needsIdentifierSetup && (
+          <form
+            onSubmit={handleSaveQuickAcquirerConfig}
+            className="mt-2.5 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex flex-wrap items-center gap-2 text-xs"
+          >
+            <span className="font-bold text-emerald-200">
+              ⚡ Ative 1 única vez a conciliação automática diária ({store?.shortName}):
+            </span>
+            <input
+              type="text"
+              inputMode="numeric"
+              placeholder="Stone Code (9 dígitos)"
+              value={quickStoneCode}
+              onChange={e => setQuickStoneCode(e.target.value)}
+              className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-white/20 text-white text-xs font-bold w-40 focus:outline-none"
+            />
+            <input
+              type="text"
+              inputMode="numeric"
+              placeholder="PV Rede (opcional)"
+              value={quickRedePv}
+              onChange={e => setQuickRedePv(e.target.value)}
+              className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-white/20 text-white text-xs font-bold w-36 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={savingQuickCfg}
+              className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer"
+            >
+              {savingQuickCfg ? 'Ativando...' : 'Ativar Automático 24h'}
+            </button>
+          </form>
+        )}
 
         {/* Optional Monthly Revenue Goal Progress */}
         {summary.revenueGoal > 0 && (
