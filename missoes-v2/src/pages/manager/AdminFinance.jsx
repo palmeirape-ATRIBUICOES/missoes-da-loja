@@ -1104,6 +1104,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
         {/* Always-Visible Store Wallet across all tabs (with Mask & Hide options) */}
         <StoreWalletBanner
           selectedMonth={selectedMonth}
+          selectedDate={selectedDate}
           onSelectMonth={handleMonthChange}
         />
 

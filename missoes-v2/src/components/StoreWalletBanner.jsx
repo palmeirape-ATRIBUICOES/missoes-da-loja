@@ -9,6 +9,7 @@ import {
   localDateISO,
   localMonthISO,
   parseMoneyInput,
+  shiftDateISO,
   shiftMonthISO
 } from '../utils/financeUtils'
 import { formatCurrency } from '../utils/constants'
@@ -18,6 +19,7 @@ const API_ACQUIRERS_URL = 'https://missoes-da-loja.vercel.app/api/acquirers'
 
 export default function StoreWalletBanner({
   selectedMonth,
+  selectedDate,
   onSelectMonth,
   compactDashboard = false,
   onOpenAdmin
@@ -96,11 +98,90 @@ export default function StoreWalletBanner({
   const [statusInput, setStatusInput] = useState('open')
   const [savingMonth, setSavingMonth] = useState(false)
 
-  // Live Auto-Conciliação + Saldo Atual de Hoje
+  // Live Auto-Conciliação + Saldo Atual de Hoje + Modal de Valores por Maquininha (Stone & Rede)
   const todayISO = localDateISO()
+  const activeDayISO = selectedDate || todayISO
+  const [showMachinesModal, setShowMachinesModal] = useState(false)
+  const [machineModalDate, setMachineModalDate] = useState(activeDayISO)
+
+  useEffect(() => {
+    setMachineModalDate(selectedDate || todayISO)
+  }, [selectedDate, todayISO])
+
+  // Dias recentes que já possuem conciliação automática da Stone ou da Rede
+  const recentReconciledDays = useMemo(() => {
+    return [...(financeDaysAll || [])]
+      .filter(d => d?.autoAcquirers && (d.autoAcquirers.stone || d.autoAcquirers.rede))
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+      .slice(0, 8)
+  }, [financeDaysAll])
+
+  const getAcquirerBreakdownForDate = (targetDate) => {
+    const doc = (financeDaysAll || []).find(d => d.date === targetDate) || null
+    const st = doc?.autoAcquirers?.stone || null
+    const rd = doc?.autoAcquirers?.rede || null
+
+    const sumMod = (obj) => {
+      if (!obj) return 0
+      if (Number(obj.grossTotal) > 0) return Number(obj.grossTotal)
+      return Math.round(((Number(obj.credito) || 0) + (Number(obj.debito) || 0) + (Number(obj.voucher) || 0) + (Number(obj.pix) || 0)) * 100) / 100
+    }
+
+    const stoneGross = sumMod(st)
+    const redeGross = sumMod(rd)
+    const stoneFee = Number(st?.feeTotal) || 0
+    const redeFee = Number(rd?.feeTotal) || 0
+    const stoneNet = Number(st?.netTotal) || Math.max(0, Math.round((stoneGross - stoneFee) * 100) / 100)
+    const redeNet = Number(rd?.netTotal) || Math.max(0, Math.round((redeGross - redeFee) * 100) / 100)
+
+    return {
+      date: targetDate,
+      stone: {
+        active: Boolean(st && stoneGross > 0),
+        credito: Number(st?.credito) || 0,
+        debito: Number(st?.debito) || 0,
+        voucher: Number(st?.voucher) || 0,
+        pix: Number(st?.pix) || 0,
+        grossTotal: stoneGross,
+        feeTotal: stoneFee,
+        netTotal: stoneNet,
+        txCount: Number(st?.txCount) || 0,
+        syncedAtMs: st?.syncedAtMs || 0
+      },
+      rede: {
+        active: Boolean(rd && redeGross > 0),
+        credito: Number(rd?.credito) || 0,
+        debito: Number(rd?.debito) || 0,
+        voucher: Number(rd?.voucher) || 0,
+        pix: Number(rd?.pix) || 0,
+        grossTotal: redeGross,
+        feeTotal: redeFee,
+        netTotal: redeNet,
+        txCount: Number(rd?.txCount) || 0,
+        syncedAtMs: rd?.syncedAtMs || 0
+      },
+      combinedGross: Math.round((stoneGross + redeGross) * 100) / 100,
+      combinedFee: Math.round((stoneFee + redeFee) * 100) / 100,
+      combinedNet: Math.round((stoneNet + redeNet) * 100) / 100
+    }
+  }
+
+  const activeDayMachines = useMemo(
+    () => getAcquirerBreakdownForDate(activeDayISO),
+    [financeDaysAll, activeDayISO]
+  )
+  const latestClosedMachines = useMemo(
+    () => (recentReconciledDays[0] ? getAcquirerBreakdownForDate(recentReconciledDays[0].date) : null),
+    [financeDaysAll, recentReconciledDays]
+  )
+  const modalMachines = useMemo(
+    () => getAcquirerBreakdownForDate(machineModalDate),
+    [financeDaysAll, machineModalDate]
+  )
+
   const todayMetrics = useMemo(() => {
-    const dayDoc = (financeDaysAll || []).find(d => d.date === todayISO) || null
-    const dayPay = (financePayrollAll || []).filter(p => p.date === todayISO)
+    const dayDoc = (financeDaysAll || []).find(d => d.date === activeDayISO) || null
+    const dayPay = (financePayrollAll || []).filter(p => p.date === activeDayISO)
     const inflows = Number(dayDoc?.totalInflows) || 0
     const opOut = Number(dayDoc?.totalOutflows) || 0
     const payOut = dayPay.reduce((s, x) => s + (Number(x.amount) || 0), 0)
@@ -110,7 +191,7 @@ export default function StoreWalletBanner({
       totalOut,
       net: Math.round((inflows - totalOut) * 100) / 100
     }
-  }, [financeDaysAll, financePayrollAll, todayISO])
+  }, [financeDaysAll, financePayrollAll, activeDayISO])
 
   const [syncState, setSyncState] = useState(() => {
     try { return window.__mdlAcquirerSync?.[storeId] || null } catch { return null }
@@ -230,6 +311,18 @@ export default function StoreWalletBanner({
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            onClick={() => {
+              setMachineModalDate(activeDayISO)
+              setShowMachinesModal(true)
+            }}
+            title="Ver valores conciliados da Stone e da Rede"
+            className="px-2.5 py-1 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-400/30 text-emerald-200 text-xs font-bold cursor-pointer transition flex items-center gap-1"
+          >
+            <span>📠</span>
+            <span className="hidden sm:inline">Maquininhas</span>
+          </button>
+          <button
+            type="button"
             onClick={toggleMaskValues}
             title={valuesHidden ? 'Mostrar valores' : 'Ocultar valores'}
             className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-semibold cursor-pointer transition"
@@ -327,6 +420,19 @@ export default function StoreWalletBanner({
 
             <button
               type="button"
+              onClick={() => {
+                setMachineModalDate(activeDayISO)
+                setShowMachinesModal(true)
+              }}
+              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/30 to-orange-500/30 hover:from-emerald-500/45 hover:to-orange-500/45 border border-white/20 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition shadow-xs"
+              title="Abrir janela com valores conciliados por maquininha (Stone e Rede)"
+            >
+              <span>📠</span>
+              <span>Stone & Rede</span>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleMaskValues}
               className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1 cursor-pointer transition"
               title={valuesHidden ? 'Mostrar valores financeiros' : 'Ocultar valores (Modo Privacidade)'}
@@ -370,48 +476,78 @@ export default function StoreWalletBanner({
               )}
             </div>
 
-            {/* Saldo Atual de Hoje + Status de Auto-Conciliação ao Entrar */}
-            <div className="mt-2.5 inline-flex items-center gap-2 flex-wrap bg-black/25 border border-white/10 rounded-xl px-3 py-1.5 text-xs">
-              <span className="font-bold text-slate-200">
-                📅 Saldo Atual de Hoje ({formatDateBR(todayISO).slice(0, 5)}):{' '}
-                <strong className={todayMetrics.net >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
-                  {todayMetrics.net >= 0 && !valuesHidden ? '+' : ''}
-                  {displayCurrency(todayMetrics.net, valuesHidden)}
-                </strong>
-              </span>
-              {!valuesHidden && (todayMetrics.inflows > 0 || todayMetrics.totalOut > 0) && (
-                <span className="text-[11px] text-slate-300">
-                  (🟢 {formatCurrency(todayMetrics.inflows)} • 🔴 {formatCurrency(todayMetrics.totalOut)})
+            {/* Saldo Atual do Dia + Resumo Stone & Rede + Botão Janela das Maquininhas */}
+            <div className="mt-2.5 flex items-center gap-2 flex-wrap">
+              <div className="inline-flex items-center gap-2 flex-wrap bg-black/25 border border-white/10 rounded-xl px-3 py-1.5 text-xs">
+                <span className="font-bold text-slate-200">
+                  📅 Saldo do Dia ({formatDateBR(activeDayISO).slice(0, 5)}):{' '}
+                  <strong className={todayMetrics.net >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                    {todayMetrics.net >= 0 && !valuesHidden ? '+' : ''}
+                    {displayCurrency(todayMetrics.net, valuesHidden)}
+                  </strong>
                 </span>
-              )}
-              <span className="text-white/25">|</span>
-              {syncState?.syncing ? (
-                <span className="text-[11px] font-bold text-amber-300 animate-pulse">
-                  🔄 Conciliando Stone & Rede...
+                {!valuesHidden && (todayMetrics.inflows > 0 || todayMetrics.totalOut > 0) && (
+                  <span className="text-[11px] text-slate-300">
+                    (🟢 {formatCurrency(todayMetrics.inflows)} • 🔴 {formatCurrency(todayMetrics.totalOut)})
+                  </span>
+                )}
+                <span className="text-white/25">|</span>
+                {syncState?.syncing ? (
+                  <span className="text-[11px] font-bold text-amber-300 animate-pulse">
+                    🔄 Conciliando Stone & Rede...
+                  </span>
+                ) : syncState?.result?.lastSyncTimeHM ? (
+                  <button
+                    type="button"
+                    onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
+                    title="Clique para forçar nova conciliação agora"
+                    className="text-[11px] font-bold text-emerald-300 hover:underline cursor-pointer flex items-center gap-1"
+                  >
+                    <span>⚡ Conciliado às {syncState.result.lastSyncTimeHM}</span>
+                    <span>↻</span>
+                  </button>
+                ) : syncState?.result?.skipped ? (
+                  <span className="text-[11px] text-slate-400">
+                    🔒 Isolado (aguardando chaves desta unidade)
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
+                    className="text-[11px] font-bold text-sky-300 hover:underline cursor-pointer"
+                  >
+                    🔄 Conciliar Agora
+                  </button>
+                )}
+              </div>
+
+              {/* Pílula clicável com valores conciliados da Stone e da Rede -> abre a janela detalhada! */}
+              <button
+                type="button"
+                onClick={() => {
+                  setMachineModalDate(activeDayISO)
+                  setShowMachinesModal(true)
+                }}
+                title="Clique para abrir a janela detalhada da Stone e da Rede neste dia"
+                className="inline-flex items-center gap-2 flex-wrap bg-white/10 hover:bg-white/20 border border-white/20 rounded-xl px-3 py-1.5 text-xs cursor-pointer transition shadow-xs"
+              >
+                <span className="text-sm">📠</span>
+                <span className="font-bold text-emerald-300">
+                  Stone: {displayCurrency(activeDayMachines.stone.grossTotal, valuesHidden)}
                 </span>
-              ) : syncState?.result?.lastSyncTimeHM ? (
-                <button
-                  type="button"
-                  onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
-                  title="Clique para forçar nova conciliação agora"
-                  className="text-[11px] font-bold text-emerald-300 hover:underline cursor-pointer flex items-center gap-1"
-                >
-                  <span>⚡ Conciliado às {syncState.result.lastSyncTimeHM}</span>
-                  <span>↻</span>
-                </button>
-              ) : syncState?.result?.skipped ? (
-                <span className="text-[11px] text-slate-400">
-                  🔒 Isolado (aguardando chaves desta unidade)
+                <span className="text-white/30">•</span>
+                <span className="font-bold text-orange-300">
+                  Rede: {displayCurrency(activeDayMachines.rede.grossTotal, valuesHidden)}
                 </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => triggerAcquirerAutoReconcile(storeId, 5)}
-                  className="text-[11px] font-bold text-sky-300 hover:underline cursor-pointer"
-                >
-                  🔄 Conciliar Agora
-                </button>
-              )}
+                {activeDayMachines.combinedGross === 0 && latestClosedMachines && latestClosedMachines.date !== activeDayISO && !valuesHidden && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">
+                    Últ. fechado ({formatDateBR(latestClosedMachines.date).slice(0, 5)}): {formatCurrency(latestClosedMachines.combinedGross)}
+                  </span>
+                )}
+                <span className="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-white/15 text-white">
+                  Ver Detalhes ↗
+                </span>
+              </button>
             </div>
 
             {/* Ativação Única (aparece 1 única vez se a loja já tem chave na Vercel mas ainda não gravou o Stone Code na nuvem) */}
@@ -641,6 +777,270 @@ export default function StoreWalletBanner({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* JANELA DEDICADA: VALORES CONCILIADOS POR MAQUININHA (STONE & REDE) NO DIA */}
+      {showMachinesModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 overflow-y-auto animate-fade-in">
+          <div className="bg-white rounded-3xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden my-auto">
+            {/* Header da Janela */}
+            <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white px-5 py-4 flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xl">📠</span>
+                  <h3 className="font-extrabold text-base sm:text-lg">
+                    Valores Conciliados por Maquininha — {store?.shortName || 'Unidade'}
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  Vendas conciliadas de cada operadora até o momento para a data selecionada
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={syncState?.syncing}
+                  onClick={() => triggerAcquirerAutoReconcile(storeId, 6)}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/30 text-emerald-200 text-xs font-extrabold cursor-pointer transition"
+                >
+                  {syncState?.syncing ? '⏳ Conciliando...' : '🔄 Atualizar'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMachinesModal(false)}
+                  className="w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold flex items-center justify-center cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+              {/* Seletor de Data Rápido dentro da Janela */}
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-2xl p-3">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMachineModalDate(shiftDateISO(machineModalDate, -1))}
+                    className="w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 font-bold text-slate-700 cursor-pointer"
+                  >
+                    ◀
+                  </button>
+                  <input
+                    type="date"
+                    value={machineModalDate}
+                    onChange={e => e.target.value && setMachineModalDate(e.target.value)}
+                    className="input text-xs sm:text-sm font-extrabold py-1.5 px-2.5 w-auto min-h-[36px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setMachineModalDate(shiftDateISO(machineModalDate, 1))}
+                    className="w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 font-bold text-slate-700 cursor-pointer"
+                  >
+                    ▶
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setMachineModalDate(todayISO)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition ${
+                      machineModalDate === todayISO
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Hoje ({formatDateBR(todayISO).slice(0, 5)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMachineModalDate(shiftDateISO(todayISO, -1))}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition ${
+                      machineModalDate === shiftDateISO(todayISO, -1)
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Ontem ({formatDateBR(shiftDateISO(todayISO, -1)).slice(0, 5)})
+                  </button>
+                </div>
+              </div>
+
+              {/* Aviso inteligente se estiver olhando Hoje ainda antes do fechamento das 04h da Stone */}
+              {machineModalDate === todayISO && modalMachines.stone.grossTotal === 0 && latestClosedMachines && (
+                <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2 flex-wrap text-xs text-amber-950">
+                  <span>
+                    ℹ️ A Stone fecha o lote oficial do dia corrente na virada noturna (04:00h). O último dia fechado (<strong>{formatDateBR(latestClosedMachines.date)}</strong>) já conciliou <strong>{formatCurrency(latestClosedMachines.combinedGross)}</strong>!
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMachineModalDate(latestClosedMachines.date)}
+                    className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs cursor-pointer shrink-0"
+                  >
+                    Ver {formatDateBR(latestClosedMachines.date).slice(0, 5)} →
+                  </button>
+                </div>
+              )}
+
+              {/* Grid Lado a Lado: STONE x REDE */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* CARD STONE */}
+                <div className="rounded-2xl border-2 border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+                  <div className="flex items-center justify-between border-b border-emerald-200/80 pb-2.5">
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-emerald-800 flex items-center gap-1.5">
+                        <span>💚 Maquininha STONE</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {modalMachines.stone.txCount > 0
+                          ? `${modalMachines.stone.txCount} venda(s) conciliada(s)`
+                          : 'Nenhuma venda fechada nesta data'}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] font-bold uppercase text-slate-400">Total Bruto</div>
+                      <div className="text-lg font-black text-emerald-700">
+                        {formatCurrency(modalMachines.stone.grossTotal)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-emerald-100">
+                      <span className="font-semibold text-slate-600">💳 Crédito</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.stone.credito)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-emerald-100">
+                      <span className="font-semibold text-slate-600">🏧 Débito</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.stone.debito)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-emerald-100">
+                      <span className="font-semibold text-slate-600">🎫 Voucher</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.stone.voucher)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-emerald-100">
+                      <span className="font-semibold text-slate-600">⚡ PIX Máquina</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.stone.pix)}</strong>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-emerald-200/70 flex items-center justify-between text-[11px]">
+                    <span className="text-rose-600 font-bold">
+                      Taxa: -{formatCurrency(modalMachines.stone.feeTotal)}
+                    </span>
+                    <span className="text-emerald-900 font-extrabold">
+                      Líquido: {formatCurrency(modalMachines.stone.netTotal)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* CARD REDE */}
+                <div className="rounded-2xl border-2 border-orange-200 bg-orange-50/40 p-4 space-y-3">
+                  <div className="flex items-center justify-between border-b border-orange-200/80 pb-2.5">
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-orange-800 flex items-center gap-1.5">
+                        <span>🟠 Maquininha REDE</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {modalMachines.rede.txCount > 0
+                          ? `${modalMachines.rede.txCount} venda(s) conciliada(s)`
+                          : syncState?.result?.redeStatus === 'sandbox_homologated'
+                            ? 'Homologada • Aguardando chave Produção Rede'
+                            : 'Nenhuma venda conciliada nesta data'}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] font-bold uppercase text-slate-400">Total Bruto</div>
+                      <div className="text-lg font-black text-orange-700">
+                        {formatCurrency(modalMachines.rede.grossTotal)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-orange-100">
+                      <span className="font-semibold text-slate-600">💳 Crédito</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.rede.credito)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-orange-100">
+                      <span className="font-semibold text-slate-600">🏧 Débito</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.rede.debito)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-orange-100">
+                      <span className="font-semibold text-slate-600">🎫 Voucher</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.rede.voucher)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between bg-white rounded-xl px-3 py-2 border border-orange-100">
+                      <span className="font-semibold text-slate-600">⚡ PIX Máquina</span>
+                      <strong className="text-slate-900">{formatCurrency(modalMachines.rede.pix)}</strong>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-orange-200/70 flex items-center justify-between text-[11px]">
+                    <span className="text-rose-600 font-bold">
+                      Taxa: -{formatCurrency(modalMachines.rede.feeTotal)}
+                    </span>
+                    <span className="text-orange-950 font-extrabold">
+                      Líquido: {formatCurrency(modalMachines.rede.netTotal)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Resumo Combinado das Máquinas no Dia */}
+              <div className="rounded-2xl bg-slate-900 text-white p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-slate-400">
+                    Soma Total nas Maquininhas em {formatDateBR(machineModalDate)}
+                  </div>
+                  <div className="text-xl font-black text-emerald-400">
+                    {formatCurrency(modalMachines.combinedGross)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-4 text-xs">
+                  <div>
+                    <div className="text-[10px] uppercase text-slate-400">Taxas Operadoras</div>
+                    <div className="font-bold text-rose-400">-{formatCurrency(modalMachines.combinedFee)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase text-slate-400">Total Líquido</div>
+                    <div className="font-extrabold text-white">{formatCurrency(modalMachines.combinedNet)}</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Atalhos para últimos dias já conciliados */}
+              {recentReconciledDays.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-bold uppercase text-slate-400">
+                    Últimos dias conciliados automaticamente:
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {recentReconciledDays.map(d => {
+                      const info = getAcquirerBreakdownForDate(d.date)
+                      const selected = d.date === machineModalDate
+                      return (
+                        <button
+                          key={d.date}
+                          type="button"
+                          onClick={() => setMachineModalDate(d.date)}
+                          className={`px-2.5 py-1 rounded-xl text-xs font-bold cursor-pointer transition border ${
+                            selected
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {formatDateBR(d.date).slice(0, 5)}: {formatCurrency(info.combinedGross)}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

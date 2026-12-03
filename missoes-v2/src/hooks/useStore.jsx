@@ -760,6 +760,11 @@ export function StoreProvider({ children }) {
     const totalOutflows = Math.round(outflows.reduce((acc, x) => acc + x.amount, 0) * 100) / 100
     const netDay = Math.round((totalInflows - totalOutflows) * 100) / 100
 
+    const existingDay = (financeDaysAll || []).find(d => d.date === dateStr) || null
+    const preservedAutoAcquirers = dayData.autoAcquirers !== undefined
+      ? dayData.autoAcquirers
+      : (existingDay?.autoAcquirers || undefined)
+
     const clean = JSON.parse(JSON.stringify({
       id: dateStr,
       storeId,
@@ -768,6 +773,7 @@ export function StoreProvider({ children }) {
       inflows,
       extraInflows,
       outflows,
+      ...(preservedAutoAcquirers ? { autoAcquirers: preservedAutoAcquirers } : {}),
       totalInflows,
       totalOutflows,
       netDay,
