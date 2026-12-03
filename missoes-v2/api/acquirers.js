@@ -177,71 +177,164 @@ async function fetchRedeSalesByPeriod({ pv, startDate, endDate, clientId, client
   }
 }
 
-// ---------- Consulta Vendas Stone (Pagar.me / Stone Connect v5) ----------
-async function fetchStoneSalesByPeriod({ stoneSecretKey, startDate, endDate }) {
+function shiftIsoDate(dateISO, deltaDays) {
+  const [y, m, d] = String(dateISO).split('-').map(Number)
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays))
+  return dt.toISOString().slice(0, 10)
+}
+
+function extractXmlTag(block, tagName) {
+  const rx = new RegExp(`<${tagName}>([^<]*)</${tagName}>`, 'i')
+  const m = block.match(rx)
+  return m ? m[1].trim() : ''
+}
+
+function mapStoneAccountType(accType = '', brandCode = '') {
+  const t = String(accType).toUpperCase().trim()
+  if (t === 'PIX') return 'pix'
+  if (t === 'VCHR' || t === 'ALIM' || t === 'REFE' || t === 'BNFC') return 'voucher'
+  if (t === 'DEBT') return 'debito'
+  if (t === 'CRDT') return 'credito'
+  return classifyModality(accType, brandCode)
+}
+
+// ---------- Consulta Vendas Reais na API Oficial de Conciliação Stone v2 ----------
+async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, endDate }) {
   const sk = String(stoneSecretKey || '').trim()
   if (!sk) {
-    throw new Error('Informe a Chave de API Stone / Pagar.me (sk_...) ou use a importação de CSV/Foto.')
+    throw new Error('Chave STONE_SECRET_KEY não configurada.')
+  }
+  const cleanCode = String(stoneCode || '').replace(/\D/g, '')
+  if (!cleanCode) {
+    throw new Error('Digite o Stone Code (9 dígitos) desta loja para puxar as vendas da Stone.')
   }
 
   const basic = Buffer.from(`${sk}:`).toString('base64')
-  const params = new URLSearchParams({
-    status: 'paid',
-    created_since: `${startDate}T00:00:00Z`,
-    created_until: `${endDate}T23:59:59Z`,
-    size: '100'
-  })
+  const todayISO = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
 
-  const resp = await fetch(`https://api.pagar.me/core/v5/charges?${params.toString()}`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Basic ${basic}`,
-      Accept: 'application/json'
+  // Na API de Conciliação v2 da Stone, as vendas do dia D normalmente saem no arquivo referenceDate = D+1 (após fechamento noturno) ou D
+  const candidateRefDates = new Set()
+  let cursor = startDate
+  while (cursor <= (endDate || startDate) && candidateRefDates.size < 10) {
+    candidateRefDates.add(cursor)
+    const nextDay = shiftIsoDate(cursor, 1)
+    if (nextDay <= shiftIsoDate(todayISO, 1)) {
+      candidateRefDates.add(nextDay)
     }
-  })
-
-  const text = await resp.text()
-  let payload = {}
-  try { payload = JSON.parse(text) } catch {}
-
-  if (!resp.ok) {
-    throw new Error(payload?.message || `API Stone/Pagar.me retornou HTTP ${resp.status}`)
+    cursor = nextDay
   }
 
-  const charges = Array.isArray(payload?.data) ? payload.data : []
+  const seenTxKeys = new Set()
   const byDate = {}
+  let fetchedFilesCount = 0
+  let forbiddenStoneCode = false
 
-  for (const ch of charges) {
-    const dt = String(ch.paid_at || ch.created_at || startDate).slice(0, 10)
-    const pm = String(ch.payment_method || '')
-    const brand = String(ch?.last_transaction?.card?.brand || '')
-    const bucket = classifyModality(pm, brand)
-
-    const gross = round2((Number(ch.paid_amount ?? ch.amount ?? 0) || 0) / 100)
-    if (gross <= 0) continue
-
-    if (!byDate[dt]) {
-      byDate[dt] = {
-        date: dt,
-        gross: { credito: 0, debito: 0, voucher: 0, pix: 0 },
-        net: { credito: 0, debito: 0, voucher: 0, pix: 0 },
-        grossTotal: 0,
-        feeTotal: 0,
-        netTotal: 0,
-        txCount: 0
+  for (const refDate of candidateRefDates) {
+    const url = `https://conciliation.stone.com.br/v2/merchant/conciliation-file?affiliationCode=${cleanCode}&referenceDate=${refDate}`
+    const resp = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        Authorization: `Basic ${basic}`,
+        'x-user-type': 'client',
+        'X-Accept-Redirect': 'true',
+        Accept: 'application/xml, application/json, text/xml, */*'
       }
+    })
+
+    if (resp.status === 401) {
+      throw new Error('Chave de conciliação da Stone recusada (401). Verifique se a chave pertence a esta conta.')
     }
-    byDate[dt].gross[bucket] = round2(byDate[dt].gross[bucket] + gross)
-    byDate[dt].net[bucket] = round2(byDate[dt].net[bucket] + gross)
-    byDate[dt].grossTotal = round2(byDate[dt].grossTotal + gross)
-    byDate[dt].netTotal = round2(byDate[dt].netTotal + gross)
-    byDate[dt].txCount += 1
+    if (resp.status === 403) {
+      forbiddenStoneCode = true
+      continue
+    }
+    if (resp.status === 404 || resp.status === 204) {
+      continue
+    }
+    if (!resp.ok) {
+      continue
+    }
+
+    const xmlText = await resp.text()
+    if (!xmlText || (!xmlText.includes('<FinancialTransactions') && !xmlText.includes('<Conciliation'))) {
+      continue
+    }
+    fetchedFilesCount += 1
+
+    // Extrai cada bloco <Transaction>...</Transaction> dentro de <FinancialTransactions>
+    const finSectionMatch = xmlText.match(/<FinancialTransactions>([\s\S]*?)<\/FinancialTransactions>/i)
+    const finXml = finSectionMatch ? finSectionMatch[1] : xmlText
+    const txBlocks = finXml.match(/<Transaction>[\s\S]*?<\/Transaction>/gi) || []
+
+    for (const block of txBlocks) {
+      const txKey = extractXmlTag(block, 'AcquirerTransactionKey') || extractXmlTag(block, 'InitiatorTransactionKey')
+      if (txKey && seenTxKeys.has(txKey)) continue
+      if (txKey) seenTxKeys.add(txKey)
+
+      const rawDt = extractXmlTag(block, 'AuthorizationDateTime') || extractXmlTag(block, 'CaptureDateTime')
+      let saleDate = refDate
+      if (/^\d{8}/.test(rawDt)) {
+        saleDate = `${rawDt.slice(0, 4)}-${rawDt.slice(4, 6)}-${rawDt.slice(6, 8)}`
+      }
+      if (saleDate < startDate || saleDate > (endDate || startDate)) continue
+
+      const captured = parseFloat(extractXmlTag(block, 'CapturedAmount') || extractXmlTag(block, 'AuthorizedAmount') || '0') || 0
+      const canceled = parseFloat(extractXmlTag(block, 'CanceledAmount') || '0') || 0
+      const gross = round2(Math.max(0, captured - canceled))
+      if (gross <= 0) continue
+
+      // Soma NetAmount das parcelas (<Installment><NetAmount>...</NetAmount></Installment>) se presente
+      const instBlocks = block.match(/<Installment>[\s\S]*?<\/Installment>/gi) || []
+      let netSum = 0
+      for (const ib of instBlocks) {
+        netSum += parseFloat(extractXmlTag(ib, 'NetAmount') || '0') || 0
+      }
+      const net = netSum > 0 ? round2(netSum) : gross
+      const fee = round2(Math.max(0, gross - net))
+
+      const accType = extractXmlTag(block, 'AccountType')
+      const brandId = extractXmlTag(block, 'BrandId') || extractXmlTag(block, 'Product')
+      const bucket = mapStoneAccountType(accType, brandId)
+
+      if (!byDate[saleDate]) {
+        byDate[saleDate] = {
+          date: saleDate,
+          gross: { credito: 0, debito: 0, voucher: 0, pix: 0 },
+          net: { credito: 0, debito: 0, voucher: 0, pix: 0 },
+          grossTotal: 0,
+          feeTotal: 0,
+          netTotal: 0,
+          txCount: 0
+        }
+      }
+
+      byDate[saleDate].gross[bucket] = round2(byDate[saleDate].gross[bucket] + gross)
+      byDate[saleDate].net[bucket] = round2(byDate[saleDate].net[bucket] + net)
+      byDate[saleDate].grossTotal = round2(byDate[saleDate].grossTotal + gross)
+      byDate[saleDate].feeTotal = round2(byDate[saleDate].feeTotal + fee)
+      byDate[saleDate].netTotal = round2(byDate[saleDate].netTotal + net)
+      byDate[saleDate].txCount += 1
+    }
+  }
+
+  const days = Object.values(byDate).sort((a, b) => a.date.localeCompare(b.date))
+  if (days.length === 0 && forbiddenStoneCode && fetchedFilesCount === 0) {
+    throw new Error(
+      `O Stone Code ${cleanCode} não pertence à conta dessa chave Stone (ou cada loja possui sua própria conta Stone). Confira os 9 dígitos do Stone Code desta unidade!`
+    )
   }
 
   return {
     ok: true,
-    days: Object.values(byDate).sort((a, b) => a.date.localeCompare(b.date)),
-    totalTransactions: charges.length
+    stoneCode: cleanCode,
+    fetchedFilesCount,
+    days,
+    totalTransactions: seenTxKeys.size,
+    note:
+      days.length === 0 && startDate >= todayISO
+        ? 'A Stone gera o arquivo oficial de conciliação após o fechamento noturno do dia (D+1). Teste puxar a data de ONTEM ou use a Foto da Filipeta para parciais do próprio dia!'
+        : ''
   }
 }
 
@@ -388,6 +481,7 @@ export default async function acquirersHandler(req, res) {
       if (action === 'sync_stone') {
         const sk = body.stoneSecretKey || envStoneSecret
         const result = await fetchStoneSalesByPeriod({
+          stoneCode: body.stoneCode,
           stoneSecretKey: sk,
           startDate: body.startDate,
           endDate: body.endDate || body.startDate

@@ -148,10 +148,11 @@ export default function AcquirerIntegrationModal({
 }) {
   const storageKey = `mdl_acquirer_cfg_${storeId}`
 
-  const [tab, setTab] = useState('rede_api') // 'rede_api' | 'instant_import' | 'stone_api'
+  const [tab, setTab] = useState('stone_api') // 'stone_api' | 'rede_api' | 'instant_import'
   const [redePv, setRedePv] = useState('')
   const [stoneCode, setStoneCode] = useState('')
   const [stoneSecretKey, setStoneSecretKey] = useState('')
+  const [serverHasStoneKey, setServerHasStoneKey] = useState(true)
   const [valueMode, setValueMode] = useState('gross') // 'gross' (Valor Bruto) | 'net' (Valor Líquido já sem taxa)
   const [mergeMode, setMergeMode] = useState('add') // 'add' (Somar às outras maquininhas) | 'replace' (Substituir dia)
 
@@ -186,9 +187,16 @@ export default function AcquirerIntegrationModal({
   async function checkServerRedeStatus() {
     setTestingRede(true)
     try {
-      const r = await fetch(`${API_ACQUIRERS_URL}?testRede=1&_t=${Date.now()}`)
-      const j = await r.json()
-      setRedeHealth(j)
+      const [r1, r2] = await Promise.all([
+        fetch(`${API_ACQUIRERS_URL}?testRede=1&_t=${Date.now()}`),
+        fetch(`${API_ACQUIRERS_URL}?_t=${Date.now()}`)
+      ])
+      const j1 = await r1.json()
+      const j2 = await r2.json()
+      setRedeHealth(j1)
+      if (typeof j2.hasStoneCredentials === 'boolean') {
+        setServerHasStoneKey(j2.hasStoneCredentials)
+      }
     } catch {
       setRedeHealth(null)
     } finally {
@@ -241,11 +249,16 @@ export default function AcquirerIntegrationModal({
   }
 
   async function handleSyncStone() {
-    if (!stoneSecretKey.trim()) {
-      toast.error('Informe a Chave Secreta Stone / Pagar.me (sk_...) ou use a aba de Foto / CSV ao lado.')
+    const cleanStone = stoneCode.replace(/\D/g, '')
+    if (!cleanStone) {
+      toast.error(`Digite os 9 dígitos do Stone Code da unidade ${storeName}.`)
       return
     }
-    saveLocalConfig({ stoneCode, stoneSecretKey: stoneSecretKey.trim() })
+    if (!serverHasStoneKey && !stoneSecretKey.trim()) {
+      toast.error('Informe a Chave de Conciliação Stone (sk_...).')
+      return
+    }
+    saveLocalConfig({ stoneCode: cleanStone, stoneSecretKey: stoneSecretKey.trim() })
     setSyncing(true)
     try {
       const r = await fetch(API_ACQUIRERS_URL, {
@@ -254,6 +267,7 @@ export default function AcquirerIntegrationModal({
         body: JSON.stringify({
           action: 'sync_stone',
           storeId,
+          stoneCode: cleanStone,
           stoneSecretKey: stoneSecretKey.trim(),
           startDate: selectedDate,
           endDate: selectedDate
@@ -262,11 +276,11 @@ export default function AcquirerIntegrationModal({
       const j = await r.json()
       if (!j.ok) throw new Error(j.error || 'Erro ao consultar Stone.')
       if (!j.days || j.days.length === 0) {
-        toast('Nenhuma venda encontrada na Stone para esta data.', { icon: 'ℹ️' })
+        toast(j.note || 'Nenhuma venda fechada na conciliação Stone para esta data.', { icon: 'ℹ️', duration: 4500 })
         return
       }
       setPreviewDays(j.days)
-      setPreviewSource('API Oficial Stone')
+      setPreviewSource(`API Conciliação Stone (${cleanStone})`)
       toast.success(`${j.totalTransactions} venda(s) carregadas da Stone!`)
     } catch (err) {
       toast.error(err.message || 'Erro na API Stone.')
@@ -575,16 +589,23 @@ export default function AcquirerIntegrationModal({
           {tab === 'stone_api' && (
             <div className="space-y-3.5">
               <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 space-y-1">
-                <div className="font-extrabold">💚 Integração Direta Stone / Pagar.me</div>
+                <div className="font-extrabold flex items-center gap-2 flex-wrap">
+                  <span>💚 API Oficial de Conciliação Stone v2</span>
+                  {serverHasStoneKey && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-200 text-emerald-900 text-[11px] font-extrabold">
+                      ✅ Chave Produção Ativa ("missoes")
+                    </span>
+                  )}
+                </div>
                 <p className="text-emerald-800">
-                  No chat do App Stone, peça sua chave de API (<code className="bg-white px-1 rounded font-mono">sk_...</code>) para o Stone Code da unidade <strong>{storeName}</strong>, ou use a aba <strong>📸 Foto Filipeta / CSV</strong> para importar o relatório do portal Stone agora mesmo!
+                  Sua chave oficial da Stone já está salva na nuvem! Basta informar o <strong>Stone Code (9 dígitos)</strong> da unidade <strong>{storeName}</strong> abaixo e clicar em Puxar Vendas.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="text-xs font-bold text-slate-700 block mb-1">
-                    Stone Code ({storeName})
+                    Stone Code exclusivo de {storeName} *
                   </label>
                   <input
                     type="text"
@@ -592,16 +613,16 @@ export default function AcquirerIntegrationModal({
                     placeholder="9 dígitos (ex: 123456789)"
                     value={stoneCode}
                     onChange={e => setStoneCode(e.target.value)}
-                    className="input text-sm font-bold"
+                    className="input text-sm font-extrabold"
                   />
                 </div>
                 <div>
                   <label className="text-xs font-bold text-slate-700 block mb-1">
-                    Chave Secreta API Stone/Pagar.me
+                    Chave Extra desta Loja (opcional se tiver outro login)
                   </label>
                   <input
                     type="password"
-                    placeholder="sk_..."
+                    placeholder={serverHasStoneKey ? 'Usando chave "missoes" da Vercel ✓' : 'sk_...'}
                     value={stoneSecretKey}
                     onChange={e => setStoneSecretKey(e.target.value)}
                     className="input text-sm font-mono"
@@ -615,7 +636,7 @@ export default function AcquirerIntegrationModal({
                 onClick={handleSyncStone}
                 className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm shadow cursor-pointer transition"
               >
-                {syncing ? '⏳ Consultando Stone...' : `⚡ Puxar Vendas Stone (${formatDateBR(selectedDate).slice(0, 5)})`}
+                {syncing ? '⏳ Consultando Conciliação Stone...' : `⚡ Puxar Vendas Stone (${formatDateBR(selectedDate).slice(0, 5)})`}
               </button>
             </div>
           )}
