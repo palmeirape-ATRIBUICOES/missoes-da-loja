@@ -190,10 +190,12 @@ function extractXmlTag(block, tagName) {
 
 function mapStoneAccountType(accType = '', brandCode = '') {
   const t = String(accType).toUpperCase().trim()
-  if (t === 'PIX') return 'pix'
-  if (t === 'VCHR' || t === 'ALIM' || t === 'REFE' || t === 'BNFC') return 'voucher'
-  if (t === 'DEBT') return 'debito'
-  if (t === 'CRDT') return 'credito'
+  // Tabela Oficial Stone Conciliação v2 (accounttype.md):
+  // 1 = Debit | 2 = Credit | 3 = Prepaid Debit | 4 = Prepaid Credit | 5 = Voucher
+  if (t === '1' || t === '3' || t === 'DEBT') return 'debito'
+  if (t === '2' || t === '4' || t === 'CRDT') return 'credito'
+  if (t === '5' || t === 'VCHR' || t === 'ALIM' || t === 'REFE' || t === 'BNFC') return 'voucher'
+  if (t === 'PIX' || t === '11') return 'pix'
   return classifyModality(accType, brandCode)
 }
 
@@ -341,7 +343,7 @@ async function fetchRedeSalesByPeriod({ pv, startDate, endDate, clientId, client
   }
 }
 
-// ---------- Consulta Vendas Stone (API Oficial de Conciliação v2) ----------
+// ---------- Consulta Vendas Stone (API Oficial de Conciliação v2 - Cliente Stone) ----------
 async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, endDate }) {
   const sk = String(stoneSecretKey || '').trim()
   if (!sk) {
@@ -355,41 +357,41 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
   const basic = Buffer.from(`${sk}:`).toString('base64')
   const { dateISO: todayISO } = getBrazilNowParts()
 
-  const candidateRefDates = new Set()
+  // Gera lista de datas AAAAMMDD (na Stone Conciliação, arquivos fecham a partir das 04:00 BRT do dia seguinte)
+  const candidateDatesISO = []
   let cursor = startDate
-  while (cursor <= (endDate || startDate) && candidateRefDates.size < 14) {
-    candidateRefDates.add(cursor)
-    const nextDay = shiftIsoDate(cursor, 1)
-    if (nextDay <= shiftIsoDate(todayISO, 1)) {
-      candidateRefDates.add(nextDay)
+  const finalEnd = endDate || startDate
+  while (cursor <= finalEnd && candidateDatesISO.length < 15) {
+    if (cursor < todayISO) {
+      candidateDatesISO.push(cursor)
     }
-    cursor = nextDay
+    cursor = shiftIsoDate(cursor, 1)
   }
 
   const seenTxKeys = new Set()
   const byDate = {}
   let fetchedFilesCount = 0
   let forbiddenStoneCode = false
+  let before4amLock = false
 
-  // Faz as chamadas em paralelo para rapidez máxima ao abrir o app
   const responses = await Promise.all(
-    Array.from(candidateRefDates).map(async (refDate) => {
+    candidateDatesISO.map(async (refDateISO) => {
+      const yyyymmdd = refDateISO.replace(/-/g, '')
       try {
-        const url = `https://conciliation.stone.com.br/v2/merchant/conciliation-file?affiliationCode=${cleanCode}&referenceDate=${refDate}`
+        const url = `https://conciliation.stone.com.br/v2/merchant/${cleanCode}/conciliation-file/${yyyymmdd}?layout=XML2_2`
         const resp = await fetch(url, {
           method: 'GET',
           redirect: 'follow',
           headers: {
             Authorization: `Basic ${basic}`,
-            'x-user-type': 'client',
-            'X-Accept-Redirect': 'true',
-            Accept: 'application/xml, application/json, text/xml, */*'
+            'Accept-Encoding': 'gzip',
+            'x-user-type': 'client'
           }
         })
-        const text = resp.ok ? await resp.text() : ''
-        return { refDate, status: resp.status, ok: resp.ok, text }
+        const text = await resp.text()
+        return { refDateISO, status: resp.status, ok: resp.ok, text }
       } catch {
-        return { refDate, status: 0, ok: false, text: '' }
+        return { refDateISO, status: 0, ok: false, text: '' }
       }
     })
   )
@@ -402,25 +404,33 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
       forbiddenStoneCode = true
       continue
     }
+    if (item.status === 400 && item.text.includes('04:00')) {
+      before4amLock = true
+      continue
+    }
     if (!item.ok || !item.text) continue
     if (!item.text.includes('<FinancialTransactions') && !item.text.includes('<Conciliation')) continue
 
     fetchedFilesCount += 1
     const finSectionMatch = item.text.match(/<FinancialTransactions>([\s\S]*?)<\/FinancialTransactions>/i)
-    const finXml = finSectionMatch ? finSectionMatch[1] : item.text
-    const txBlocks = finXml.match(/<Transaction>[\s\S]*?<\/Transaction>/gi) || []
+    const finXml = finSectionMatch ? finSectionMatch[1] : ''
+    const txBlocks = finXml ? (finXml.match(/<Transaction>[\s\S]*?<\/Transaction>/gi) || []) : []
 
     for (const block of txBlocks) {
+      // Conta EXCLUSIVAMENTE vendas capturadas no dia (<Captures>1</Captures>), ignorando liquidações de meses anteriores!
+      const capturesFlag = extractXmlTag(block, 'Captures')
+      if (capturesFlag !== '1') continue
+
       const txKey = extractXmlTag(block, 'AcquirerTransactionKey') || extractXmlTag(block, 'InitiatorTransactionKey')
       if (txKey && seenTxKeys.has(txKey)) continue
       if (txKey) seenTxKeys.add(txKey)
 
-      const rawDt = extractXmlTag(block, 'AuthorizationDateTime') || extractXmlTag(block, 'CaptureDateTime')
-      let saleDate = item.refDate
+      const rawDt = extractXmlTag(block, 'CaptureLocalDateTime') || extractXmlTag(block, 'AuthorizationDateTime')
+      let saleDate = item.refDateISO
       if (/^\d{8}/.test(rawDt)) {
         saleDate = `${rawDt.slice(0, 4)}-${rawDt.slice(4, 6)}-${rawDt.slice(6, 8)}`
       }
-      if (saleDate < startDate || saleDate > (endDate || startDate)) continue
+      if (saleDate < startDate || saleDate > finalEnd) continue
 
       const captured = parseFloat(extractXmlTag(block, 'CapturedAmount') || extractXmlTag(block, 'AuthorizedAmount') || '0') || 0
       const canceled = parseFloat(extractXmlTag(block, 'CanceledAmount') || '0') || 0
@@ -471,9 +481,10 @@ async function fetchStoneSalesByPeriod({ stoneCode, stoneSecretKey, startDate, e
     fetchedFilesCount,
     days,
     totalTransactions: seenTxKeys.size,
-    note:
-      days.length === 0 && startDate >= todayISO
-        ? 'A Stone disponibiliza o arquivo fechado na virada noturna; vendas dos dias anteriores já conciliam sozinhas.'
+    note: before4amLock
+      ? 'O fechamento de ontem na Stone libera automaticamente às 04:00h da manhã (os dias anteriores já foram conciliados!).'
+      : days.length === 0 && startDate >= todayISO
+        ? 'A Stone disponibiliza o arquivo fechado a partir das 04:00h da manhã seguinte (nosso robô puxa sozinho às 06:30h e sempre que você abre o app!).'
         : ''
   }
 }
@@ -803,7 +814,7 @@ export default async function acquirersHandler(req, res) {
 
     return res.status(200).json({
       ok: true,
-      version: 'v6.0-auto-reconcile',
+      version: 'v6.1-stone-live',
       storeId: queryStoreId,
       hasRedeCredentials: Boolean(creds.redeClientId && creds.redeClientSecret),
       hasStoneCredentials: Boolean(creds.stoneSecretKey),
