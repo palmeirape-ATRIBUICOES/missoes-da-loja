@@ -8,6 +8,7 @@ import FinanceCharts from '../../components/FinanceCharts'
 import CreditCardManager from '../../components/CreditCardManager'
 import WhatsAppAssistantPanel from '../../components/WhatsAppAssistantPanel'
 import BillsAndBudgetsPanel from '../../components/BillsAndBudgetsPanel'
+import AcquirerIntegrationModal from '../../components/AcquirerIntegrationModal'
 import {
   INFLOW_METHODS,
   OUTFLOW_CATEGORIES,
@@ -107,6 +108,7 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
   const [dayNotes, setDayNotes] = useState('')
   const [savingDay, setSavingDay] = useState(false)
   const [autoSaveLabel, setAutoSaveLabel] = useState('')
+  const [showAcquirerModal, setShowAcquirerModal] = useState(false)
 
   const outflowBoxRef = useRef(null)
   const extraBoxRef = useRef(null)
@@ -478,6 +480,65 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
       { inflows: nextInf, extraInflows: finalExtraInflows, outflows: finalOutflows, notes: dayNotes },
       `Movimento de ${formatDateBR(selectedDate)} sincronizado no caixa!`
     )
+  }
+
+  async function handleApplyImportedDays({ days = [], valueMode = 'gross', mergeMode = 'add', sourceLabel = 'Maquininha' }) {
+    if (!days.length) return
+    setSavingDay(true)
+    try {
+      for (const imp of days) {
+        const dt = imp.date || selectedDate
+        const bucket = valueMode === 'net' ? imp.net : imp.gross
+        const existing = dt === selectedDate
+          ? dayStateRef.current
+          : ((financeDaysAll || []).find(d => d.date === dt) || null)
+        const baseInf = existing?.inflows || { credito: 0, debito: 0, voucher: 0, pix: 0, dinheiro: 0 }
+
+        const nextInflows = mergeMode === 'replace'
+          ? {
+              credito: Number(bucket.credito) || 0,
+              debito: Number(bucket.debito) || 0,
+              voucher: Number(bucket.voucher) || 0,
+              pix: Number(bucket.pix) || 0,
+              dinheiro: Number(baseInf.dinheiro) || 0
+            }
+          : {
+              credito: Math.round(((Number(baseInf.credito) || 0) + (Number(bucket.credito) || 0)) * 100) / 100,
+              debito: Math.round(((Number(baseInf.debito) || 0) + (Number(bucket.debito) || 0)) * 100) / 100,
+              voucher: Math.round(((Number(baseInf.voucher) || 0) + (Number(bucket.voucher) || 0)) * 100) / 100,
+              pix: Math.round(((Number(baseInf.pix) || 0) + (Number(bucket.pix) || 0)) * 100) / 100,
+              dinheiro: Number(baseInf.dinheiro) || 0
+            }
+
+        const noteTag = `[${sourceLabel}]`
+        const curNotes = String(existing?.notes || '')
+        const nextNotes = curNotes.includes(noteTag) ? curNotes : `${curNotes ? curNotes + ' • ' : ''}${noteTag}`
+
+        await saveFinanceDay({
+          date: dt,
+          inflows: nextInflows,
+          extraInflows: existing?.extraInflows || [],
+          outflows: existing?.outflows || [],
+          notes: nextNotes
+        })
+
+        if (dt === selectedDate) {
+          setDayInflows(nextInflows)
+          setDayNotes(nextNotes)
+          dayStateRef.current = {
+            ...dayStateRef.current,
+            inflows: nextInflows,
+            notes: nextNotes
+          }
+          localWriteLockUntilRef.current = Date.now() + 2500
+        }
+      }
+      toast.success(`✅ ${days.length} dia(s) da ${sourceLabel} gravado(s) no caixa!`)
+    } catch (err) {
+      toast.error('Erro ao gravar vendas importadas: ' + (err.message || ''))
+    } finally {
+      setSavingDay(false)
+    }
   }
 
   // ===== TAB 2: EMPLOYEE PAYROLL STATE =====
@@ -1152,12 +1213,21 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               {/* LEFT: ENTRADAS DO DIA */}
               <div className="lg:col-span-5 card p-5 bg-white space-y-4">
-                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-3 gap-2">
                   <div>
-                    <h2 className="font-extrabold text-slate-900 text-base flex items-center gap-2">
-                      <span className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center text-sm">🟢</span>
-                      <span>Entradas do Dia</span>
-                    </h2>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="font-extrabold text-slate-900 text-base flex items-center gap-2">
+                        <span className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center text-sm">🟢</span>
+                        <span>Entradas do Dia</span>
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setShowAcquirerModal(true)}
+                        className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-orange-600 to-emerald-600 text-white text-[11px] font-extrabold shadow-xs hover:opacity-95 cursor-pointer transition flex items-center gap-1"
+                      >
+                        <span>💳 Stone & Rede</span>
+                      </button>
+                    </div>
                     <p className="text-xs text-slate-500 mt-0.5">
                       Digite o valor para somar e salvar automaticamente (o campo volta a 0,00)
                     </p>
@@ -2482,6 +2552,15 @@ export default function AdminFinance({ onBack, initialTab = 'diario' }) {
           </div>
         )}
       </main>
+
+      <AcquirerIntegrationModal
+        isOpen={showAcquirerModal}
+        onClose={() => setShowAcquirerModal(false)}
+        storeId={storeId}
+        storeName={store?.shortName || 'Unidade'}
+        selectedDate={selectedDate}
+        onApplyImportedDays={handleApplyImportedDays}
+      />
     </div>
   )
 }
