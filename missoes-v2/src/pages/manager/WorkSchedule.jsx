@@ -1,14 +1,11 @@
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import { useAuth } from '../../hooks/useAuth'
 import { useStore } from '../../hooks/useStore'
 import { localDateISO } from '../../utils/financeUtils'
 import {
-  LEGAL_REGIMES_5X2,
   buildEffectiveShiftsMap,
-  computeShiftNetMinutes,
-  formatMinutesDuration,
-  getMonthDays,
   getWeeksTouchingMonth,
+  getMonthDays,
   getPrevMonthKey,
   getNextMonthKey,
   formatMonthLabelPT,
@@ -29,6 +26,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     scheduleConfig,
     saveWorkScheduleMonth,
     saveScheduleConfig,
+    loading: storeLoading,
     isForbiddenCrossStoreEmployee
   } = useStore()
 
@@ -37,16 +35,14 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   const initialMonth = todayISO.slice(0, 7)
 
   const [selectedMonth, setSelectedMonth] = useState(initialMonth)
-  const [viewMode, setViewMode] = useState('week') // 'week' | 'month'
   const [selectedWeekIdx, setSelectedWeekIdx] = useState(0)
-  const [activeBrush, setActiveBrush] = useState('M') // Shift code or 'EDIT' or 'CLEAR'
-  const [saveStatus, setSaveStatus] = useState('idle') // 'idle' | 'saving' | 'saved'
-  const [showRulesGuide, setShowRulesGuide] = useState(false)
-  const [showConfigModal, setShowConfigModal] = useState(false)
-  const [editingCell, setEditingCell] = useState(null) // { empName, dateISO, code, start, end, breakMin, note }
-  const [copiedToast, setCopiedToast] = useState('')
+  const [showFullMonth, setShowFullMonth] = useState(false)
+  const [pickerCell, setPickerCell] = useState(null) // { empName, dayObj, currentCode }
+  const [showHoursModal, setShowHoursModal] = useState(false)
+  const [toastMsg, setToastMsg] = useState('')
+  const autoFilledMonthsRef = useRef(new Set())
 
-  // Consolida colaboradores ativos da loja (isolados contra mistura entre lojas)
+  // Lista única e limpa dos funcionários ativos desta loja
   const rosterNames = useMemo(() => {
     const mapLower = new Map()
     ;(activeEmployees || []).forEach((e) => {
@@ -60,52 +56,112 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       if (!n || isForbiddenCrossStoreEmployee?.(n)) return
       if (!mapLower.has(n.toLowerCase())) mapLower.set(n.toLowerCase(), n)
     })
-    ;(scheduleConfig?.extraRosterNames || []).forEach((rawName) => {
-      const n = String(rawName || '').trim()
-      if (!n || isForbiddenCrossStoreEmployee?.(n)) return
-      if (!mapLower.has(n.toLowerCase())) mapLower.set(n.toLowerCase(), n)
-    })
-    const hiddenSet = new Set((scheduleConfig?.hiddenRosterNames || []).map(x => String(x).toLowerCase()))
-    return Array.from(mapLower.values()).filter(n => !hiddenSet.has(n.toLowerCase()))
-  }, [activeEmployees, contrachequeEmployees, scheduleConfig, isForbiddenCrossStoreEmployee])
+    return Array.from(mapLower.values())
+  }, [activeEmployees, contrachequeEmployees, isForbiddenCrossStoreEmployee])
 
   const weeklyHoursCap = Number(scheduleConfig?.weeklyHoursCap) || 42
-  const minDailyStaff = Number(scheduleConfig?.minDailyStaff) || Math.max(1, Math.min(3, rosterNames.length - 1))
   const employeeMeta = scheduleConfig?.employeeMeta || {}
   const shiftsMap = useMemo(() => buildEffectiveShiftsMap(scheduleConfig), [scheduleConfig])
 
-  // Documentos de escala do mês atual, anterior e próximo (para semanas que cruzam a virada do mês)
   const prevMonthKey = useMemo(() => getPrevMonthKey(selectedMonth), [selectedMonth])
   const nextMonthKey = useMemo(() => getNextMonthKey(selectedMonth), [selectedMonth])
 
   const scheduleByMonthMap = useMemo(() => {
     const m = {}
-    ;(workSchedulesAll || []).forEach(docItem => {
+    ;(workSchedulesAll || []).forEach((docItem) => {
       const mk = docItem.monthKey || docItem.id
       if (mk) m[mk] = docItem
     })
     return m
   }, [workSchedulesAll])
 
-  const currentMonthDoc = scheduleByMonthMap[selectedMonth] || { assignments: {}, notes: '' }
+  const currentMonthDoc = scheduleByMonthMap[selectedMonth] || { assignments: {} }
   const prevMonthDoc = scheduleByMonthMap[prevMonthKey] || { assignments: {} }
   const nextMonthDoc = scheduleByMonthMap[nextMonthKey] || { assignments: {} }
 
-  const monthDays = useMemo(() => getMonthDays(selectedMonth), [selectedMonth])
   const weeks = useMemo(() => getWeeksTouchingMonth(selectedMonth), [selectedMonth])
+  const monthDays = useMemo(() => getMonthDays(selectedMonth), [selectedMonth])
 
-  // Seleciona automaticamente a semana atual quando estiver no mês corrente
+  // Abre direto na semana de HOJE
   useEffect(() => {
     if (weeks.length === 0) return
-    const idxWithToday = weeks.findIndex(w => w.days.some(d => d.dateISO === todayISO))
-    if (idxWithToday >= 0) {
-      setSelectedWeekIdx(idxWithToday)
-    } else {
-      setSelectedWeekIdx(0)
-    }
+    const idxToday = weeks.findIndex((w) => w.days.some((d) => d.dateISO === todayISO))
+    setSelectedWeekIdx(idxToday >= 0 ? idxToday : 0)
   }, [selectedMonth, weeks.length, todayISO])
 
+  // AUTO-PREENCHIMENTO AUTOMÁTICO:
+  // Assim que o gerente abre a tela, preenche sozinho o mês atual (e também o mês vizinho
+  // caso a semana atual pegue o fim do mês anterior, ex.: Seg 30/11 a Dom 06/12) sem nenhum quadro vazio!
+  useEffect(() => {
+    if (!canEdit || storeLoading || rosterNames.length === 0) return
+
+    const monthsToEnsure = [selectedMonth]
+    if (activeWeek) {
+      activeWeek.days.forEach((d) => {
+        const mk = d.dateISO.slice(0, 7)
+        if (!monthsToEnsure.includes(mk)) monthsToEnsure.push(mk)
+      })
+    }
+    monthsToEnsure.sort()
+
+    let rollingPrevAssign = prevMonthDoc.assignments || {}
+    monthsToEnsure.forEach((mk) => {
+      const targetDoc = scheduleByMonthMap[mk] || { assignments: {} }
+      const existingAssign = targetDoc.assignments || {}
+      const missingEmployees = rosterNames.filter(
+        (emp) => !existingAssign[emp] || Object.keys(existingAssign[emp]).length === 0
+      )
+      if (missingEmployees.length === 0) {
+        rollingPrevAssign = existingAssign
+        return
+      }
+
+      const autoKey = `${mk}_${rosterNames.join('|')}`
+      if (autoFilledMonthsRef.current.has(autoKey)) return
+      autoFilledMonthsRef.current.add(autoKey)
+
+      const fullGenerated = generateSmart5x2Month({
+        monthKeyStr: mk,
+        employeesList: rosterNames,
+        employeeMeta,
+        shiftsMap,
+        weeklyHoursCap,
+        prevMonthAssignments: rollingPrevAssign,
+        existingAssignments: existingAssign,
+        preserveExcused: true
+      })
+
+      const merged = JSON.parse(JSON.stringify(existingAssign))
+      missingEmployees.forEach((emp) => {
+        merged[emp] = fullGenerated[emp]
+      })
+      rollingPrevAssign = merged
+
+      saveWorkScheduleMonth(mk, {
+        assignments: merged,
+        published: true
+      }).catch((err) => console.error('Erro no autopreenchimento da escala:', err))
+    })
+  }, [
+    canEdit,
+    storeLoading,
+    selectedMonth,
+    activeWeek,
+    rosterNames,
+    scheduleByMonthMap,
+    prevMonthDoc.assignments,
+    employeeMeta,
+    shiftsMap,
+    weeklyHoursCap,
+    saveWorkScheduleMonth
+  ])
+
   const activeWeek = weeks[selectedWeekIdx] || weeks[0] || null
+
+  function notify(msg) {
+    setToastMsg(msg)
+    setTimeout(() => setToastMsg(''), 3000)
+  }
 
   const getCellForDate = (empName, dateISO) => {
     const mk = String(dateISO).slice(0, 7)
@@ -113,7 +169,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     return docTarget?.assignments?.[empName]?.[dateISO] || null
   }
 
-  // Auditoria Trabalhista 5x2 em tempo real
+  // Auditoria em linguagem simples
   const audit = useMemo(() => {
     return auditScheduleCompliance({
       monthKeyStr: selectedMonth,
@@ -124,7 +180,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       nextMonthAssignments: nextMonthDoc.assignments || {},
       shiftsMap,
       weeklyHoursCap,
-      minDailyStaff
+      minDailyStaff: Math.max(1, Math.min(2, rosterNames.length - 1))
     })
   }, [
     selectedMonth,
@@ -134,215 +190,131 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     prevMonthDoc.assignments,
     nextMonthDoc.assignments,
     shiftsMap,
-    weeklyHoursCap,
-    minDailyStaff
+    weeklyHoursCap
   ])
 
-  // Resumo individual para visão do Funcionário
-  const myEmployeeSummary = useMemo(() => {
-    if (!currentUser || isManager) return null
-    const matchedName = rosterNames.find(n => n.toLowerCase() === String(currentUser).toLowerCase()) || currentUser
-    const tomorrowISO = addDaysISO(todayISO, 1)
-    const todayCell = getCellForDate(matchedName, todayISO)
-    const tomorrowCell = getCellForDate(matchedName, tomorrowISO)
-
-    const upcomingOffs = []
-    for (let i = 0; i < 14; i++) {
-      const iso = addDaysISO(todayISO, i)
-      const c = getCellForDate(matchedName, iso)
-      if (c && shiftsMap[c.code] && !shiftsMap[c.code].isWork) {
-        upcomingOffs.push({ dateISO: iso, code: c.code })
-      }
-    }
-
-    return {
-      name: matchedName,
-      todayCell,
-      tomorrowCell,
-      tomorrowISO,
-      upcomingOffs: upcomingOffs.slice(0, 4)
-    }
-  }, [currentUser, isManager, rosterNames, todayISO, scheduleByMonthMap, shiftsMap])
-
-  function flashSaved() {
-    setSaveStatus('saved')
-    setTimeout(() => {
-      setSaveStatus(prev => (prev === 'saved' ? 'idle' : prev))
-    }, 2200)
-  }
-
-  function showMiniToast(msg) {
-    setCopiedToast(msg)
-    setTimeout(() => setCopiedToast(''), 3000)
-  }
-
-  async function persistCellChange(empName, dateISO, newCellValue) {
-    if (!canEdit) return
-    const targetMonth = String(dateISO).slice(0, 7)
-    const existingMonthDoc = scheduleByMonthMap[targetMonth] || { assignments: {}, notes: '' }
-    const nextAssignments = JSON.parse(JSON.stringify(existingMonthDoc.assignments || {}))
-    if (!nextAssignments[empName]) nextAssignments[empName] = {}
-
-    if (!newCellValue || !newCellValue.code) {
-      delete nextAssignments[empName][dateISO]
-    } else {
-      nextAssignments[empName][dateISO] = newCellValue
-    }
-
-    setSaveStatus('saving')
-    try {
-      await saveWorkScheduleMonth(targetMonth, {
-        assignments: nextAssignments,
-        notes: existingMonthDoc.notes || '',
-        published: true
-      })
-      flashSaved()
-    } catch (err) {
-      console.error('Erro ao salvar célula da escala:', err)
-      setSaveStatus('idle')
-    }
-  }
-
-  function handleCellClick(empName, dayObj) {
-    const existing = getCellForDate(empName, dayObj.dateISO)
-    if (!canEdit) return
-
-    if (activeBrush === 'EDIT') {
-      const fallbackCode = existing?.code || employeeMeta[empName]?.defaultShift || 'M'
-      const def = shiftsMap[fallbackCode] || shiftsMap.M
-      setEditingCell({
-        empName,
-        dateISO: dayObj.dateISO,
-        dowFull: dayObj.dowFull,
-        code: existing?.code || fallbackCode,
-        start: existing?.start ?? def.start ?? '',
-        end: existing?.end ?? def.end ?? '',
-        breakMin: existing?.breakMin ?? def.breakMin ?? 60,
-        note: existing?.note || ''
-      })
-      return
-    }
-
-    if (activeBrush === 'CLEAR') {
-      persistCellChange(empName, dayObj.dateISO, null)
-      return
-    }
-
-    // Se clicar em Domingo com pincel de Folga comum ('F'), usa automaticamente 'FD' (Domingo de Folga)
-    let codeToApply = activeBrush
-    if (dayObj.isSunday && activeBrush === 'F') codeToApply = 'FD'
-    if (!dayObj.isSunday && activeBrush === 'FD') codeToApply = 'F'
-
-    const shiftDef = shiftsMap[codeToApply]
-    if (!shiftDef) return
-
-    // Se já estiver exatamente com o mesmo código sem edição customizada, alterna para Folga / Trabalho rápido
-    if (existing?.code === codeToApply) {
-      const toggleCode = shiftDef.isWork ? (dayObj.isSunday ? 'FD' : 'F') : (employeeMeta[empName]?.defaultShift || 'M')
-      const toggleDef = shiftsMap[toggleCode]
-      persistCellChange(empName, dayObj.dateISO, {
-        code: toggleCode,
-        start: toggleDef.isWork ? toggleDef.start : '',
-        end: toggleDef.isWork ? toggleDef.end : '',
-        breakMin: toggleDef.isWork ? toggleDef.breakMin : 0,
-        note: existing?.note || ''
-      })
-      return
-    }
-
-    persistCellChange(empName, dayObj.dateISO, {
-      code: codeToApply,
-      start: shiftDef.isWork ? shiftDef.start : '',
-      end: shiftDef.isWork ? shiftDef.end : '',
-      breakMin: shiftDef.isWork ? shiftDef.breakMin : 0,
-      note: existing?.note || ''
-    })
-  }
-
-  async function handleAutoGenerateMonth() {
+  // Botão 1-Clique: Preencher / Reorganizar Escala Automática do Mês
+  async function handleFillAutomaticNow(skipConfirm = false) {
     if (!canEdit || rosterNames.length === 0) return
-    const hasExisting = Object.keys(currentMonthDoc.assignments || {}).some(
-      k => Object.keys(currentMonthDoc.assignments[k] || {}).length > 0
-    )
-    if (hasExisting) {
+    if (!skipConfirm) {
       const ok = window.confirm(
-        `Gerar nova Escala 5x2 inteligente para ${formatMonthLabelPT(selectedMonth)}?\n\n` +
-        `• Todos os colaboradores terão 5 dias de trabalho e 2 folgas semanais;\n` +
-        `• Revezamento automático de domingos (1 sim / 1 não);\n` +
-        `• Zero sequências maiores que 6 dias seguidos;\n` +
-        `• Férias e Atestados já lançados serão preservados.`
+        `Deseja preencher/reorganizar automaticamente a escala de ${formatMonthLabelPT(selectedMonth)}?\n\n` +
+        `O sistema vai distribuir sozinho:\n` +
+        `✅ 5 dias de trabalho e 2 folgas por semana para cada pessoa\n` +
+        `✅ Revezamento automático de domingos\n` +
+        `✅ Equipe dividida para a loja nunca ficar descoberta`
       )
       if (!ok) return
     }
 
-    setSaveStatus('saving')
-    try {
-      const generated = generateSmart5x2Month({
-        monthKeyStr: selectedMonth,
-        employeesList: rosterNames,
-        employeeMeta,
-        shiftsMap,
-        weeklyHoursCap,
-        prevMonthAssignments: prevMonthDoc.assignments || {},
-        existingAssignments: currentMonthDoc.assignments || {},
-        preserveExcused: true
-      })
-      await saveWorkScheduleMonth(selectedMonth, {
-        assignments: generated,
-        notes: currentMonthDoc.notes || '',
-        published: true
-      })
-      flashSaved()
-      showMiniToast('✨ Escala 5x2 do mês gerada sem conflitos trabalhistas!')
-    } catch (err) {
-      console.error('Erro ao gerar escala automática:', err)
-      setSaveStatus('idle')
+    const generated = generateSmart5x2Month({
+      monthKeyStr: selectedMonth,
+      employeesList: rosterNames,
+      employeeMeta,
+      shiftsMap,
+      weeklyHoursCap,
+      prevMonthAssignments: prevMonthDoc.assignments || {},
+      existingAssignments: currentMonthDoc.assignments || {},
+      preserveExcused: true
+    })
+
+    // Também preenche dias da semana visível que pertençam ao mês vizinho (ex.: 30/11 na Semana 1 de Dezembro)
+    if (activeWeek) {
+      const neighborMonths = new Set(
+        activeWeek.days.map((d) => d.dateISO.slice(0, 7)).filter((mk) => mk !== selectedMonth)
+      )
+      for (const nmk of neighborMonths) {
+        const nDoc = scheduleByMonthMap[nmk]
+        const nEmpty = !nDoc?.assignments || Object.keys(nDoc.assignments).length === 0
+        if (nEmpty) {
+          const nGen = generateSmart5x2Month({
+            monthKeyStr: nmk,
+            employeesList: rosterNames,
+            employeeMeta,
+            shiftsMap,
+            weeklyHoursCap
+          })
+          await saveWorkScheduleMonth(nmk, { assignments: nGen, published: true })
+        }
+      }
     }
+
+    await saveWorkScheduleMonth(selectedMonth, {
+      assignments: generated,
+      published: true
+    })
+    notify('✅ Escala preenchida automaticamente com sucesso!')
   }
 
-  async function handleRegimeChange(newCap) {
+  // Trocar o turno fixo do funcionário (Manhã / Tarde / Padaria) em 1 clique direto na linha dele!
+  async function handleChangeEmployeeDefaultShift(empName, newShiftCode) {
     if (!canEdit) return
-    const numericCap = Number(newCap)
-    if (!LEGAL_REGIMES_5X2[numericCap]) return
-    setSaveStatus('saving')
-    try {
-      // Atualiza o teto semanal e recalcula horários padrão se não foram customizados manualmente
-      const freshDefaults = buildEffectiveShiftsMap({ weeklyHoursCap: numericCap })
-      const updatedAssignments = JSON.parse(JSON.stringify(currentMonthDoc.assignments || {}))
-      Object.keys(updatedAssignments).forEach((emp) => {
-        Object.keys(updatedAssignments[emp] || {}).forEach((dt) => {
-          const cell = updatedAssignments[emp][dt]
-          if (cell && freshDefaults[cell.code]?.isWork && !cell.customHours) {
-            cell.start = freshDefaults[cell.code].start
-            cell.end = freshDefaults[cell.code].end
-            cell.breakMin = freshDefaults[cell.code].breakMin
-          }
-        })
-      })
+    const shiftDef = shiftsMap[newShiftCode]
+    if (!shiftDef) return
 
-      await saveScheduleConfig({
-        ...scheduleConfig,
-        weeklyHoursCap: numericCap,
-        customShifts: {} // adota os horários exatos do novo regime (8h24 / 8h00 / 8h48)
-      })
-      if (Object.keys(updatedAssignments).length > 0) {
-        await saveWorkScheduleMonth(selectedMonth, {
-          assignments: updatedAssignments,
-          notes: currentMonthDoc.notes || '',
-          published: true
-        })
+    const nextMeta = {
+      ...employeeMeta,
+      [empName]: {
+        ...(employeeMeta[empName] || { gender: inferDefaultGender(empName) }),
+        defaultShift: newShiftCode
       }
-      flashSaved()
-      showMiniToast(`⚖️ Regime ajustado para ${numericCap}h semanais (${LEGAL_REGIMES_5X2[numericCap].dailyLabel})!`)
-    } catch (err) {
-      console.error(err)
-      setSaveStatus('idle')
     }
+    await saveScheduleConfig({
+      ...scheduleConfig,
+      employeeMeta: nextMeta
+    })
+
+    // Atualiza automaticamente todos os dias de trabalho deste funcionário no mês atual!
+    const nextAssignments = JSON.parse(JSON.stringify(currentMonthDoc.assignments || {}))
+    if (nextAssignments[empName]) {
+      Object.keys(nextAssignments[empName]).forEach((dt) => {
+        const c = nextAssignments[empName][dt]
+        if (c && shiftsMap[c.code]?.isWork) {
+          nextAssignments[empName][dt] = {
+            code: newShiftCode,
+            start: shiftDef.start,
+            end: shiftDef.end,
+            breakMin: shiftDef.breakMin
+          }
+        }
+      })
+      await saveWorkScheduleMonth(selectedMonth, {
+        assignments: nextAssignments,
+        published: true
+      })
+    }
+    notify(`👍 Turno de ${empName} atualizado para ${shiftDef.label}!`)
+  }
+
+  // Trocar um único dia clicando nele
+  async function handleSelectCellOption(empName, dateISO, newCode) {
+    if (!canEdit) return
+    const targetMonth = String(dateISO).slice(0, 7)
+    const existingDoc = scheduleByMonthMap[targetMonth] || { assignments: {} }
+    const nextAssignments = JSON.parse(JSON.stringify(existingDoc.assignments || {}))
+    if (!nextAssignments[empName]) nextAssignments[empName] = {}
+
+    const dtSunday = new Date(dateISO + 'T12:00:00Z').getUTCDay() === 0
+    const finalCode = newCode === 'F' && dtSunday ? 'FD' : newCode
+    const def = shiftsMap[finalCode]
+
+    nextAssignments[empName][dateISO] = {
+      code: finalCode,
+      start: def?.isWork ? def.start : '',
+      end: def?.isWork ? def.end : '',
+      breakMin: def?.isWork ? def.breakMin : 0
+    }
+
+    await saveWorkScheduleMonth(targetMonth, {
+      assignments: nextAssignments,
+      published: true
+    })
+    setPickerCell(null)
+    notify('💾 Dia atualizado!')
   }
 
   function handleShareWhatsApp() {
     if (!activeWeek) return
-    // Monta mapa combinado das células da semana ativa (mesmo se cruzar virada de mês)
     const combinedWeekAssignments = {}
     rosterNames.forEach((emp) => {
       combinedWeekAssignments[emp] = {}
@@ -359,669 +331,402 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       shiftsMap
     })
     navigator.clipboard?.writeText(text).catch(() => {})
-    const encoded = encodeURIComponent(text)
-    window.open(`https://wa.me/?text=${encoded}`, '_blank', 'noopener,noreferrer')
-    showMiniToast('📲 Resumo da semana copiado e aberto no WhatsApp!')
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer')
   }
 
-  const regimeInfo = LEGAL_REGIMES_5X2[weeklyHoursCap] || LEGAL_REGIMES_5X2[42]
+  // Resumo pessoal quando aberto pelo Funcionário
+  const mySummary = useMemo(() => {
+    if (!currentUser || isManager) return null
+    const empName = rosterNames.find((n) => n.toLowerCase() === currentUser.toLowerCase()) || currentUser
+    const tomorrowISO = addDaysISO(todayISO, 1)
+    return {
+      name: empName,
+      todayCell: getCellForDate(empName, todayISO),
+      tomorrowCell: getCellForDate(empName, tomorrowISO),
+      tomorrowISO
+    }
+  }, [currentUser, isManager, rosterNames, todayISO, scheduleByMonthMap])
+
+  // Navegação simples de semana (avança/volta semanas até entre meses!)
+  function goPrevWeek() {
+    if (selectedWeekIdx > 0) {
+      setSelectedWeekIdx(selectedWeekIdx - 1)
+    } else {
+      const prevMk = getPrevMonthKey(selectedMonth)
+      const prevWks = getWeeksTouchingMonth(prevMk)
+      setSelectedMonth(prevMk)
+      setSelectedWeekIdx(Math.max(0, prevWks.length - 1))
+    }
+  }
+
+  function goNextWeek() {
+    if (selectedWeekIdx < weeks.length - 1) {
+      setSelectedWeekIdx(selectedWeekIdx + 1)
+    } else {
+      setSelectedMonth(getNextMonthKey(selectedMonth))
+      setSelectedWeekIdx(0)
+    }
+  }
+
+  function renderSimpleShiftCard(cell, isSunday) {
+    if (!cell || !cell.code || !shiftsMap[cell.code]) {
+      return (
+        <div className="h-16 rounded-2xl border border-dashed border-slate-200 flex items-center justify-center text-xs font-semibold text-slate-400">
+          Toque p/ escolher
+        </div>
+      )
+    }
+
+    const def = shiftsMap[cell.code]
+    if (!def.isWork) {
+      const label = cell.code === 'FE' ? 'FÉRIAS' : cell.code === 'AT' ? 'ATESTADO' : 'FOLGA'
+      const icon = cell.code === 'FE' ? '✈️' : cell.code === 'AT' ? '🏥' : isSunday ? '🌴' : '🏖️'
+      return (
+        <div className="h-16 rounded-2xl bg-emerald-100 border-2 border-emerald-300 text-emerald-900 flex flex-col items-center justify-center shadow-2xs">
+          <div className="text-sm font-black flex items-center gap-1">
+            <span>{icon}</span>
+            <span>{label}</span>
+          </div>
+          <div className="text-[11px] font-semibold text-emerald-700">Descanso</div>
+        </div>
+      )
+    }
+
+    const colorMap = {
+      M: 'bg-sky-50 border-sky-200 text-sky-950',
+      T: 'bg-violet-50 border-violet-200 text-violet-950',
+      P: 'bg-amber-50 border-amber-200 text-amber-950',
+      I: 'bg-indigo-50 border-indigo-200 text-indigo-950'
+    }
+    const shortTitle =
+      cell.code === 'M' ? 'Manhã' : cell.code === 'T' ? 'Tarde' : cell.code === 'P' ? 'Padaria' : 'Interm.'
+
+    return (
+      <div
+        className={`h-16 rounded-2xl border px-2 flex flex-col items-center justify-center ${
+          colorMap[cell.code] || 'bg-slate-50 border-slate-200 text-slate-900'
+        }`}
+      >
+        <div className="text-xs font-black flex items-center gap-1">
+          <span>{def.icon}</span>
+          <span>{shortTitle}</span>
+        </div>
+        <div className="text-[11px] font-bold opacity-80 mt-0.5">
+          {cell.start || def.start} às {cell.end || def.end}
+        </div>
+      </div>
+    )
+  }
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-16 print:bg-white print:pb-0">
-      {/* Toast flutuante */}
-      {copiedToast && (
-        <div className="fixed bottom-5 right-5 z-50 bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl text-sm font-semibold flex items-center gap-2 animate-fade-in print:hidden">
-          <span>{copiedToast}</span>
+    <div className="min-h-screen bg-slate-50 pb-14 print:bg-white print:pb-0">
+      {/* Aviso rápido de salvamento */}
+      {toastMsg && (
+        <div className="fixed bottom-5 right-5 z-50 bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-xl text-sm font-bold print:hidden">
+          {toastMsg}
         </div>
       )}
 
-      <div className="max-w-[1400px] mx-auto px-3 sm:px-6 pt-4 space-y-4">
-        {/* CABEÇALHO EXECUTIVO DA ESCALA 5x2 */}
-        <div
-          className="rounded-3xl p-5 sm:p-6 text-white shadow-xl relative overflow-hidden print:hidden"
-          style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 55%, #1d4ed8 100%)' }}
-        >
-          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                {onBack && (
-                  <button
-                    onClick={onBack}
-                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold transition cursor-pointer"
-                  >
-                    ← Voltar
-                  </button>
-                )}
-                <span className="px-3 py-1 rounded-full bg-indigo-400/25 border border-indigo-300/30 text-xs font-bold tracking-wide uppercase">
-                  🏪 {store?.shortName || storeLabel}
-                </span>
-                <span className="px-3 py-1 rounded-full bg-emerald-400/20 border border-emerald-300/30 text-emerald-200 text-xs font-bold">
-                  ⚖️ {regimeInfo.badge} • {weeklyHoursCap}h/sem ({regimeInfo.dailyLabel})
-                </span>
-                {saveStatus === 'saving' && (
-                  <span className="px-2.5 py-1 rounded-full bg-amber-400/20 text-amber-200 text-xs font-semibold animate-pulse">
-                    ⏳ Salvando...
-                  </span>
-                )}
-                {saveStatus === 'saved' && (
-                  <span className="px-2.5 py-1 rounded-full bg-emerald-500/30 text-emerald-100 text-xs font-semibold">
-                    💾 Salvo automaticamente
-                  </span>
-                )}
-              </div>
-
-              <h1 className="text-2xl sm:text-3xl font-black tracking-tight flex items-center gap-2.5">
-                <span>📅</span>
-                <span>{canEdit ? 'Escala 5x2 Inteligente' : 'Minha Escala 5x2'}</span>
-              </h1>
-              <p className="text-indigo-200 text-xs sm:text-sm max-w-2xl">
-                {regimeInfo.description}
-              </p>
-            </div>
-
-            {/* Controles de Mês e Ações Rápidas */}
-            <div className="flex flex-wrap items-center gap-2.5">
-              {/* Seletor de Mês */}
-              <div className="flex items-center bg-white/10 backdrop-blur-md border border-white/15 rounded-2xl p-1">
-                <button
-                  onClick={() => setSelectedMonth(getPrevMonthKey(selectedMonth))}
-                  className="px-3 py-1.5 rounded-xl hover:bg-white/15 text-sm font-bold cursor-pointer transition"
-                  title="Mês anterior"
-                >
-                  ◀
-                </button>
-                <span className="px-3 text-sm font-extrabold min-w-[148px] text-center capitalize">
-                  {formatMonthLabelPT(selectedMonth)}
-                </span>
-                <button
-                  onClick={() => setSelectedMonth(getNextMonthKey(selectedMonth))}
-                  className="px-3 py-1.5 rounded-xl hover:bg-white/15 text-sm font-bold cursor-pointer transition"
-                  title="Próximo mês"
-                >
-                  ▶
-                </button>
-              </div>
-
-              {/* Alternador Semana / Mês */}
-              <div className="flex items-center bg-white/10 border border-white/15 rounded-2xl p-1 text-xs font-bold">
-                <button
-                  onClick={() => setViewMode('week')}
-                  className={`px-3 py-2 rounded-xl transition cursor-pointer ${
-                    viewMode === 'week' ? 'bg-white text-indigo-950 shadow' : 'text-indigo-100 hover:bg-white/10'
-                  }`}
-                >
-                  🗓️ Semana
-                </button>
-                <button
-                  onClick={() => setViewMode('month')}
-                  className={`px-3 py-2 rounded-xl transition cursor-pointer ${
-                    viewMode === 'month' ? 'bg-white text-indigo-950 shadow' : 'text-indigo-100 hover:bg-white/10'
-                  }`}
-                >
-                  📊 Mês Inteiro
-                </button>
-              </div>
-
-              {canEdit && (
-                <>
-                  <button
-                    onClick={handleAutoGenerateMonth}
-                    className="px-4 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-400 to-teal-500 hover:from-emerald-300 hover:to-teal-400 text-slate-950 font-black text-xs sm:text-sm shadow-lg transition cursor-pointer flex items-center gap-1.5"
-                  >
-                    <span>🪄</span>
-                    <span>Gerar 5x2 Automática</span>
-                  </button>
-
-                  <button
-                    onClick={() => setShowConfigModal(true)}
-                    className="px-3.5 py-2.5 rounded-2xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs sm:text-sm border border-white/20 transition cursor-pointer flex items-center gap-1.5"
-                  >
-                    <span>⚙️</span>
-                    <span>Turnos & Equipe</span>
-                  </button>
-                </>
-              )}
-
+      {/* TOPO LIMPO E DIRETO */}
+      <header className="bg-white border-b border-slate-200 px-4 py-3.5 sticky top-0 z-30 print:hidden">
+        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            {onBack && (
               <button
-                onClick={handleShareWhatsApp}
-                className="px-3.5 py-2.5 rounded-2xl bg-green-500/90 hover:bg-green-500 text-white font-bold text-xs sm:text-sm shadow transition cursor-pointer flex items-center gap-1.5"
+                onClick={onBack}
+                className="w-10 h-10 rounded-xl bg-slate-100 hover:bg-slate-200 text-lg font-bold flex items-center justify-center cursor-pointer"
               >
-                <span>📲</span>
-                <span>WhatsApp</span>
+                ←
               </button>
-
-              <button
-                onClick={() => window.print()}
-                className="px-3.5 py-2.5 rounded-2xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs sm:text-sm border border-white/15 transition cursor-pointer flex items-center gap-1.5"
-              >
-                <span>🖨️</span>
-                <span>Imprimir</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Barra de Regime da Lei 5x2 (apenas Gerente) */}
-          {canEdit && (
-            <div className="mt-4 pt-3.5 border-t border-white/15 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-indigo-200 uppercase tracking-wider">
-                  Regime Semanal:
-                </span>
-                {[42, 40, 44].map((cap) => {
-                  const active = weeklyHoursCap === cap
-                  return (
-                    <button
-                      key={cap}
-                      onClick={() => handleRegimeChange(cap)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border ${
-                        active
-                          ? 'bg-white text-indigo-950 border-white shadow-sm'
-                          : 'bg-white/5 text-indigo-100 border-white/15 hover:bg-white/15'
-                      }`}
-                    >
-                      {cap}h/sem ({LEGAL_REGIMES_5X2[cap].dailyLabel})
-                      {cap === 42 ? ' • Vigente 2026' : cap === 40 ? ' • Meta 40h' : ''}
-                    </button>
-                  )
-                })}
-              </div>
-
-              <button
-                onClick={() => setShowRulesGuide(!showRulesGuide)}
-                className="text-xs font-bold text-indigo-200 hover:text-white underline cursor-pointer"
-              >
-                {showRulesGuide ? '▲ Ocultar resumo da Lei 5x2' : '📜 Ver regras oficiais da Escala 5x2'}
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* CABEÇALHO EXCLUSIVO DE IMPRESSÃO (MURAL A4) */}
-        <div className="hidden print:block border-b-2 border-slate-900 pb-3 mb-4">
-          <div className="flex items-center justify-between">
+            )}
             <div>
-              <h1 className="text-xl font-black text-slate-900 uppercase">
-                Escala de Trabalho 5x2 — {store?.name || storeLabel}
+              <h1 className="text-lg sm:text-xl font-black text-slate-900 flex items-center gap-2">
+                <span>📅</span>
+                <span>Escala 5x2 — {store?.shortName || storeLabel}</span>
               </h1>
-              <p className="text-xs text-slate-600">
-                Competência: {formatMonthLabelPT(selectedMonth)} {viewMode === 'week' && activeWeek ? `• ${activeWeek.label}` : ''} • Regime {weeklyHoursCap}h semanais ({regimeInfo.dailyLabel} + 1h intervalo)
-              </p>
-            </div>
-            <div className="text-right text-xs text-slate-500">
-              Impresso em {new Date().toLocaleDateString('pt-BR')}
-            </div>
-          </div>
-        </div>
-
-        {/* GUIA RÁPIDO DA REGULAMENTAÇÃO 5x2 */}
-        {showRulesGuide && (
-          <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-4 sm:p-5 grid grid-cols-1 md:grid-cols-4 gap-3 print:hidden">
-            <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-100">
-              <div className="font-black text-indigo-950 text-sm mb-1">1️⃣ 5 Dias × 2 Folgas (DSR)</div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Cada colaborador trabalha no máximo <strong>5 dias na semana</strong> e tem direito a <strong>2 folgas semanais</strong> (preferencialmente seguidas ou revezadas para manter a padaria aberta 7 dias).
-              </p>
-            </div>
-            <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-100">
-              <div className="font-black text-emerald-950 text-sm mb-1">2️⃣ Transição 42h → 40h</div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Pela regulamentação de 2026, o limite cai para <strong>42h semanais</strong> (5 × 8h24min, divisor 210) a partir de 16/12/2026 e chega a <strong>40h semanais</strong> (5 × 8h00, divisor 200) em dez/2027, sem redução salarial.
-              </p>
-            </div>
-            <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-100">
-              <div className="font-black text-amber-950 text-sm mb-1">3️⃣ Domingos (Art. 386 CLT)</div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                No comércio/panificação, <strong>mulheres</strong> devem folgar ao menos <strong>1 domingo a cada 2 semanas</strong> (quinzenal). Para <strong>homens</strong>, ao menos 1 domingo a cada 3 semanas.
-              </p>
-            </div>
-            <div className="p-3.5 rounded-xl bg-rose-50/70 border border-rose-100">
-              <div className="font-black text-rose-950 text-sm mb-1">4️⃣ Trava de 6 Dias & 11h</div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                É proibido trabalhar <strong>mais de 6 dias consecutivos</strong> sem folga (OJ 410 TST) e o descanso entre o fim de um turno e o início do dia seguinte deve ter no mínimo <strong>11 horas</strong> (Art. 66 CLT).
+              <p className="text-xs text-slate-500">
+                Cada funcionário trabalha <strong>5 dias</strong> e tem <strong>2 folgas</strong> toda semana.
               </p>
             </div>
           </div>
-        )}
 
-        {/* DESTAQUE PESSOAL DO FUNCIONÁRIO (QUANDO LOGADO COMO COLABORADOR) */}
-        {myEmployeeSummary && (
-          <div className="bg-white rounded-3xl border border-indigo-100 shadow-sm p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 print:hidden">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-indigo-600 text-white font-black text-lg flex items-center justify-center shadow">
-                {String(myEmployeeSummary.name).slice(0, 2).toUpperCase()}
-              </div>
-              <div>
-                <div className="text-xs font-bold uppercase tracking-wider text-indigo-600">
-                  Resumo da Sua Escala • {myEmployeeSummary.name}
-                </div>
-                <div className="text-base sm:text-lg font-black text-slate-900 mt-0.5">
-                  {(() => {
-                    const tc = myEmployeeSummary.todayCell
-                    const def = tc ? shiftsMap[tc.code] : null
-                    if (!def) return 'Hoje: Escala ainda não preenchida'
-                    if (!def.isWork) return `Hoje (${formatShortDayBR(todayISO)}): ${def.icon} ${def.label} — Bom descanso!`
-                    return `Hoje (${formatShortDayBR(todayISO)}): ${def.icon} ${def.label} (${tc.start || def.start} às ${tc.end || def.end})`
-                  })()}
-                </div>
-                <div className="text-xs text-slate-500 mt-0.5">
-                  {(() => {
-                    const tmc = myEmployeeSummary.tomorrowCell
-                    const def = tmc ? shiftsMap[tmc.code] : null
-                    if (!def) return `Amanhã (${formatShortDayBR(myEmployeeSummary.tomorrowISO)}): a definir`
-                    if (!def.isWork) return `Amanhã (${formatShortDayBR(myEmployeeSummary.tomorrowISO)}): ${def.icon} ${def.label}`
-                    return `Amanhã (${formatShortDayBR(myEmployeeSummary.tomorrowISO)}): ${def.icon} ${def.label} (${tmc.start || def.start} às ${tmc.end || def.end})`
-                  })()}
-                </div>
-              </div>
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {canEdit && (
+              <button
+                onClick={() => handleFillAutomaticNow(false)}
+                className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm shadow-md cursor-pointer transition flex items-center gap-1.5"
+              >
+                <span>⚡</span>
+                <span>Preencher Escala Automática</span>
+              </button>
+            )}
 
-            {myEmployeeSummary.upcomingOffs.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-slate-500">Próximas folgas:</span>
-                {myEmployeeSummary.upcomingOffs.map((off) => (
-                  <span
-                    key={off.dateISO}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-extrabold"
-                  >
-                    {off.code === 'FD' ? '🌴 Dom ' : '🏖️ '}
-                    {formatShortDayBR(off.dateISO)}
-                  </span>
-                ))}
-              </div>
+            <button
+              onClick={handleShareWhatsApp}
+              className="px-3.5 py-2.5 rounded-xl bg-green-50 text-green-800 hover:bg-green-100 border border-green-200 font-extrabold text-xs sm:text-sm cursor-pointer transition"
+            >
+              📲 Enviar no WhatsApp
+            </button>
+
+            <button
+              onClick={() => window.print()}
+              className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm cursor-pointer transition"
+            >
+              🖨️ Imprimir
+            </button>
+
+            {canEdit && (
+              <button
+                onClick={() => setShowHoursModal(true)}
+                className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm cursor-pointer transition"
+                title="Ajustar horários de entrada e saída"
+              >
+                ⏰ Horários
+              </button>
             )}
           </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-3 sm:px-6 pt-5 space-y-4">
+        {/* Cabeçalho para folha impressa */}
+        <div className="hidden print:block border-b-2 border-slate-900 pb-2 mb-3">
+          <h1 className="text-lg font-black uppercase">
+            Escala 5x2 — {store?.name || storeLabel} ({activeWeek?.label || formatMonthLabelPT(selectedMonth)})
+          </h1>
+        </div>
+
+        {/* Cartão Pessoal do Funcionário (apenas quando logado como funcionário) */}
+        {mySummary && (
+          <div className="bg-indigo-600 text-white rounded-3xl p-5 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+            <div>
+              <div className="text-xs font-bold uppercase text-indigo-200">Olá, {mySummary.name}!</div>
+              <div className="text-lg font-black mt-0.5">
+                {(() => {
+                  const c = mySummary.todayCell
+                  const def = c?.code ? shiftsMap[c.code] : null
+                  if (!def) return 'Sua escala de hoje está abaixo'
+                  if (!def.isWork) return '🏖️ Hoje é sua FOLGA! Bom descanso!'
+                  return `Hoje você trabalha das ${c.start || def.start} às ${c.end || def.end}`
+                })()}
+              </div>
+              <div className="text-xs text-indigo-100 mt-1">
+                {(() => {
+                  const c = mySummary.tomorrowCell
+                  const def = c?.code ? shiftsMap[c.code] : null
+                  if (!def) return ''
+                  if (!def.isWork) return `Amanhã (${formatShortDayBR(mySummary.tomorrowISO)}): 🏖️ FOLGA`
+                  return `Amanhã (${formatShortDayBR(mySummary.tomorrowISO)}): ${c.start || def.start} às ${c.end || def.end}`
+                })()}
+              </div>
+            </div>
+          </div>
         )}
 
-        {/* SEMÁFORO DA AUDITORIA LEGAL (VISÍVEL AO GERENTE) */}
+        {/* PASSO A PASSO SUPER SIMPLES PARA O GERENTE */}
         {canEdit && (
-          <div
-            className={`rounded-2xl border p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 print:hidden ${
-              audit.isEmpty
-                ? 'bg-amber-50/80 border-amber-200 text-amber-950'
-                : audit.errorCount === 0
-                ? 'bg-emerald-50/90 border-emerald-200 text-emerald-950'
-                : 'bg-rose-50/90 border-rose-200 text-rose-950'
-            }`}
-          >
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 font-black text-sm sm:text-base">
-                {audit.isEmpty ? (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 print:hidden">
+            <div className="flex items-start sm:items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-xl shrink-0">
+                {audit.errorCount === 0 ? '✅' : '⚠️'}
+              </div>
+              <div>
+                {audit.errorCount === 0 ? (
                   <>
-                    <span>🪄</span>
-                    <span>Escala de {formatMonthLabelPT(selectedMonth)} ainda em branco</span>
-                  </>
-                ) : audit.errorCount === 0 ? (
-                  <>
-                    <span>✅</span>
-                    <span>100% em Conformidade com a Regulamentação 5x2!</span>
+                    <div className="font-black text-slate-900 text-sm sm:text-base">
+                      Pronto! A escala já está montada automaticamente dentro da lei 5x2.
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5">
+                      <strong>Como mexer:</strong> escolha abaixo se a pessoa é da <strong>Manhã</strong>, <strong>Tarde</strong> ou <strong>Padaria</strong>. Se quiser mudar a folga de alguém, <strong>basta clicar no dia</strong>!
+                    </div>
                   </>
                 ) : (
                   <>
-                    <span>🚨</span>
-                    <span>{audit.errorCount} ponto(s) de atenção trabalhista encontrado(s)</span>
+                    <div className="font-black text-rose-700 text-sm sm:text-base">
+                      Atenção: {audit.alerts[0]?.message}
+                    </div>
+                    <div className="text-xs text-slate-600 mt-0.5">
+                      Clique no botão ao lado se quiser que o sistema ajuste as folgas sozinho.
+                    </div>
                   </>
                 )}
               </div>
-
-              {audit.isEmpty ? (
-                <p className="text-xs opacity-85">
-                  Clique em <strong>“🪄 Gerar 5x2 Automática”</strong> no topo para montar todo o mês respeitando 2 folgas semanais, domingos quinzenais e cobertura diária da loja, ou pinte manualmente na grade abaixo.
-                </p>
-              ) : audit.errorCount === 0 && audit.warningCount === 0 && audit.coverageWarnings.length === 0 ? (
-                <p className="text-xs opacity-85">
-                  Todos os colaboradores estão com 2 folgas semanais garantidas, revezamento legal de domingos, descanso interjornada ≥ 11h e no máximo 6 dias seguidos.
-                </p>
-              ) : (
-                <ul className="text-xs space-y-1 mt-1.5 max-h-36 overflow-y-auto pr-2">
-                  {audit.alerts.slice(0, 8).map((al, i) => (
-                    <li key={i} className="flex items-start gap-1.5 font-medium">
-                      <span>{al.severity === 'error' ? '⛔' : '⚠️'}</span>
-                      <span>{al.message}</span>
-                    </li>
-                  ))}
-                  {audit.coverageWarnings.slice(0, 4).map((cw, i) => (
-                    <li key={`cov_${i}`} className="flex items-start gap-1.5 font-medium text-amber-800">
-                      <span>🏪</span>
-                      <span>{cw.message}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
             </div>
 
             {audit.errorCount > 0 && (
               <button
-                onClick={handleAutoGenerateMonth}
-                className="shrink-0 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow cursor-pointer transition"
+                onClick={() => handleFillAutomaticNow(true)}
+                className="shrink-0 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
               >
-                🪄 Corrigir Escala Automaticamente
+                ⚡ Ajustar Folgas Sozinho
               </button>
             )}
           </div>
         )}
 
-        {/* BARRA DE PINCEL INTERATIVO (CLIQUE E PINTE) */}
-        {canEdit && (
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 sm:p-4 print:hidden">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-              <span className="text-xs font-extrabold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                <span>🎨</span>
-                <span>Pincel Rápido — Selecione um turno ou folga abaixo e clique nos quadros da grade:</span>
-              </span>
-              <span className="text-[11px] text-slate-400 font-medium">
-                Dica: clicar novamente no mesmo turno alterna rápido para Folga!
-              </span>
+        {/* BARRA DE NAVEGAÇÃO DA SEMANA */}
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-2xl border border-slate-200 px-4 py-3 print:hidden">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={goPrevWeek}
+              className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-black text-slate-700 cursor-pointer"
+            >
+              ◀ Semana Anterior
+            </button>
+            <div className="px-3 text-center">
+              <div className="text-sm sm:text-base font-black text-slate-900">
+                {showFullMonth
+                  ? `Mês de ${formatMonthLabelPT(selectedMonth)}`
+                  : activeWeek
+                  ? `${activeWeek.label}`
+                  : formatMonthLabelPT(selectedMonth)}
+              </div>
+              <div className="text-[11px] font-semibold text-slate-500 capitalize">
+                {formatMonthLabelPT(selectedMonth)}
+              </div>
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {['P', 'M', 'I', 'T', 'F', 'FD', 'FE', 'AT'].map((code) => {
-                const def = shiftsMap[code]
-                if (!def) return null
-                const isSelected = activeBrush === code
-                return (
-                  <button
-                    key={code}
-                    onClick={() => setActiveBrush(code)}
-                    className={`px-3 py-2 rounded-xl border text-xs font-extrabold transition cursor-pointer flex items-center gap-1.5 ${
-                      isSelected
-                        ? `${def.pillClass} border-transparent shadow-md scale-[1.03]`
-                        : `${def.bgClass} hover:opacity-90`
-                    }`}
-                  >
-                    <span>{def.icon}</span>
-                    <span>{def.label}</span>
-                    {def.isWork && (
-                      <span className={`text-[10px] font-semibold ${isSelected ? 'text-white/90' : 'opacity-75'}`}>
-                        ({def.start}–{def.end})
-                      </span>
-                    )}
-                  </button>
-                )
-              })}
-
-              <div className="h-6 w-px bg-slate-200 mx-1 hidden sm:block" />
-
-              <button
-                onClick={() => setActiveBrush('EDIT')}
-                className={`px-3 py-2 rounded-xl border text-xs font-extrabold transition cursor-pointer flex items-center gap-1.5 ${
-                  activeBrush === 'EDIT'
-                    ? 'bg-slate-900 text-white border-slate-900 shadow-md'
-                    : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
-                }`}
-              >
-                <span>✏️</span>
-                <span>Horário Personalizado / Obs</span>
-              </button>
-
-              <button
-                onClick={() => setActiveBrush('CLEAR')}
-                className={`px-3 py-2 rounded-xl border text-xs font-bold transition cursor-pointer flex items-center gap-1 ${
-                  activeBrush === 'CLEAR'
-                    ? 'bg-red-600 text-white border-red-600 shadow-md'
-                    : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                <span>🧽</span>
-                <span>Limpar</span>
-              </button>
-            </div>
+            <button
+              onClick={goNextWeek}
+              className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-black text-slate-700 cursor-pointer"
+            >
+              Próxima Semana ▶
+            </button>
           </div>
-        )}
 
-        {/* SELETOR DE SEMANAS (QUANDO EM VISÃO SEMANAL) */}
-        {viewMode === 'week' && weeks.length > 0 && (
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 print:hidden">
-            {weeks.map((wk, idx) => {
-              const isSelected = idx === selectedWeekIdx
-              const hasToday = wk.days.some(d => d.dateISO === todayISO)
-              return (
-                <button
-                  key={wk.mondayISO}
-                  onClick={() => setSelectedWeekIdx(idx)}
-                  className={`shrink-0 px-4 py-2.5 rounded-2xl border text-xs font-extrabold transition cursor-pointer flex items-center gap-2 ${
-                    isSelected
-                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-md'
-                      : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'
-                  }`}
-                >
-                  <span>Semana {wk.weekIndex}</span>
-                  <span className={isSelected ? 'text-indigo-100 font-semibold' : 'text-slate-400 font-semibold'}>
-                    ({wk.shortLabel})
-                  </span>
-                  {hasToday && (
-                    <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black uppercase ${
-                      isSelected ? 'bg-white text-indigo-700' : 'bg-indigo-100 text-indigo-700'
-                    }`}>
-                      Hoje
-                    </span>
-                  )}
-                </button>
-              )
-            })}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                setSelectedMonth(initialMonth)
+                setShowFullMonth(false)
+              }}
+              className="px-3 py-2 rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-extrabold cursor-pointer"
+            >
+              📍 Ir para Hoje
+            </button>
+            <button
+              onClick={() => setShowFullMonth(!showFullMonth)}
+              className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+            >
+              {showFullMonth ? '🗓️ Voltar para Semana' : '📊 Ver Mês Inteiro'}
+            </button>
           </div>
-        )}
+        </div>
 
-        {/* GRADE VISUAL DA ESCALA 5x2 */}
+        {/* TABELA PRINCIPAL DA SEMANA — GRANDE, LIMPA E FÁCIL */}
         {rosterNames.length === 0 ? (
-          <div className="bg-white rounded-3xl border border-slate-200 p-10 text-center space-y-3">
-            <div className="text-4xl">👥</div>
-            <h3 className="text-lg font-black text-slate-800">Nenhum colaborador ativo encontrado nesta loja</h3>
-            <p className="text-sm text-slate-500 max-w-md mx-auto">
-              Cadastre os colaboradores na aba Equipe ou adicione nomes diretamente nas configurações da escala.
-            </p>
-            {canEdit && (
-              <button
-                onClick={() => setShowConfigModal(true)}
-                className="px-5 py-2.5 rounded-2xl bg-indigo-600 text-white font-bold text-sm cursor-pointer"
-              >
-                ➕ Adicionar Colaboradores na Escala
-              </button>
-            )}
+          <div className="bg-white rounded-3xl border border-slate-200 p-10 text-center space-y-2">
+            <div className="text-3xl">👥</div>
+            <div className="font-black text-slate-800">Nenhum funcionário cadastrado nesta loja ainda</div>
+            <div className="text-xs text-slate-500">Cadastre sua equipe na aba Equipe e volte aqui que a escala será montada sozinha!</div>
           </div>
-        ) : viewMode === 'week' && activeWeek ? (
-          /* ================= VISÃO SEMANAL DETALHADA (SEGUNDA A DOMINGO) ================= */
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden print:border-slate-400 print:rounded-none">
+        ) : !showFullMonth && activeWeek ? (
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden print:rounded-none print:border-slate-400">
             <div className="overflow-x-auto">
-              <table className="w-full border-collapse min-w-[920px]">
+              <table className="w-full border-collapse min-w-[860px]">
                 <thead>
-                  <tr className="bg-slate-100/90 border-b border-slate-200 text-left">
-                    <th className="sticky left-0 z-20 bg-slate-100 px-4 py-3.5 text-xs font-black uppercase tracking-wider text-slate-700 w-[210px] border-r border-slate-200">
-                      Colaborador ({rosterNames.length})
+                  <tr className="bg-slate-100 border-b border-slate-200">
+                    <th className="sticky left-0 z-20 bg-slate-100 px-4 py-3.5 text-left text-xs font-black uppercase text-slate-600 w-[220px] border-r border-slate-200">
+                      Funcionário & Turno
                     </th>
                     {activeWeek.days.map((d) => {
                       const isToday = d.dateISO === todayISO
                       return (
                         <th
                           key={d.dateISO}
-                          className={`px-2.5 py-3 text-center border-r border-slate-200/80 ${
+                          className={`px-2 py-3 text-center border-r border-slate-200/80 ${
                             isToday
-                              ? 'bg-indigo-50 text-indigo-950'
+                              ? 'bg-indigo-600 text-white'
                               : d.isSunday
-                              ? 'bg-amber-50/70 text-amber-950'
+                              ? 'bg-amber-50 text-amber-950'
                               : 'text-slate-700'
-                          } ${!d.inCurrentMonth ? 'opacity-65' : ''}`}
+                          }`}
                         >
-                          <div className="text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-1">
-                            <span>{d.dowShort}</span>
-                            {d.isSunday && <span>☀️</span>}
-                            {isToday && (
-                              <span className="px-1.5 py-0.2 rounded bg-indigo-600 text-white text-[9px] print:hidden">
-                                HOJE
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-sm font-black mt-0.5">
+                          <div className="text-xs font-black uppercase">{d.dowFull}</div>
+                          <div className={`text-xs font-bold mt-0.5 ${isToday ? 'text-indigo-100' : 'opacity-75'}`}>
                             {String(d.dayNum).padStart(2, '0')}/{String(d.monthNum).padStart(2, '0')}
+                            {isToday ? ' • HOJE' : ''}
                           </div>
                         </th>
                       )
                     })}
-                    <th className="px-3 py-3 text-center text-xs font-black uppercase tracking-wider text-slate-700 w-[135px] bg-slate-100">
-                      Balanço 5x2
+                    <th className="px-3 py-3 text-center text-xs font-black uppercase text-slate-600 w-[120px] bg-slate-100">
+                      Na Semana
                     </th>
                   </tr>
                 </thead>
 
                 <tbody className="divide-y divide-slate-200">
-                  {rosterNames.map((empName) => {
-                    const meta = employeeMeta[empName] || {}
-                    const gender = meta.gender || inferDefaultGender(empName)
-                    const empAudit = audit.perEmployee[empName]
+                  {rosterNames.map((empName, idx) => {
+                    const savedShift = employeeMeta[empName]?.defaultShift || (idx % 2 === 0 ? 'M' : 'T')
                     const isMe = !isManager && currentUser && empName.toLowerCase() === currentUser.toLowerCase()
 
-                    // Soma semanal ao vivo
-                    let wkWork = 0
-                    let wkRest = 0
-                    let wkNetMin = 0
+                    let workCount = 0
+                    let offCount = 0
                     activeWeek.days.forEach((d) => {
                       const c = getCellForDate(empName, d.dateISO)
-                      if (c && c.code) {
-                        if (shiftsMap[c.code]?.isWork) {
-                          wkWork++
-                          wkNetMin += computeShiftNetMinutes(c, shiftsMap)
-                        } else {
-                          wkRest++
-                        }
+                      if (c?.code) {
+                        if (shiftsMap[c.code]?.isWork) workCount++
+                        else offCount++
                       }
                     })
-
-                    const weekBalanced = wkWork <= 5 && (wkWork + wkRest < 7 || wkRest >= 2)
+                    const ok5x2 = workCount <= 5 && (workCount + offCount < 7 || offCount >= 2)
 
                     return (
-                      <tr
-                        key={empName}
-                        className={`transition ${
-                          isMe ? 'bg-indigo-50/40 ring-2 ring-inset ring-indigo-400' : 'hover:bg-slate-50/70'
-                        }`}
-                      >
-                        {/* Coluna Fixa do Colaborador */}
+                      <tr key={empName} className={isMe ? 'bg-indigo-50/40' : 'hover:bg-slate-50/60'}>
+                        {/* Nome + Escolha Simples do Turno Padrão */}
                         <td className="sticky left-0 z-10 bg-white px-4 py-3 border-r border-slate-200">
-                          <div className="flex items-center gap-2.5">
-                            <div
-                              className={`w-9 h-9 rounded-xl font-black text-xs flex items-center justify-center shrink-0 ${
-                                isMe
-                                  ? 'bg-indigo-600 text-white'
-                                  : empAudit?.isCompliant === false
-                                  ? 'bg-rose-100 text-rose-700 border border-rose-300'
-                                  : 'bg-slate-100 text-slate-700'
-                              }`}
+                          <div className="font-black text-sm text-slate-900">{empName}</div>
+                          {canEdit ? (
+                            <select
+                              value={savedShift}
+                              onChange={(e) => handleChangeEmployeeDefaultShift(empName, e.target.value)}
+                              className="mt-1.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 cursor-pointer hover:border-indigo-300"
                             >
-                              {empName.slice(0, 2).toUpperCase()}
+                              <option value="M">🌅 Turno Manhã ({shiftsMap.M.start})</option>
+                              <option value="T">🌙 Turno Tarde ({shiftsMap.T.start})</option>
+                              <option value="P">🍞 Turno Padaria ({shiftsMap.P.start})</option>
+                              <option value="I">☀️ Intermediário ({shiftsMap.I.start})</option>
+                            </select>
+                          ) : (
+                            <div className="text-xs text-slate-500 mt-0.5">
+                              {shiftsMap[savedShift]?.icon} {shiftsMap[savedShift]?.label}
                             </div>
-                            <div className="min-w-0">
-                              <div className="font-extrabold text-sm text-slate-900 truncate flex items-center gap-1">
-                                <span>{empName}</span>
-                                {isMe && (
-                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-600 text-white font-bold">
-                                    Você
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
-                                <span>{meta.sector || 'Loja'}</span>
-                                <span>•</span>
-                                <span title={gender === 'F' ? 'Regra Art. 386 CLT (Domingo quinzenal)' : 'Regra Geral Comércio'}>
-                                  {gender === 'F' ? '♀ Dom 15d' : '♂ Geral'}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
+                          )}
                         </td>
 
-                        {/* 7 Dias da Semana */}
+                        {/* 7 Dias de Segunda a Domingo */}
                         {activeWeek.days.map((d) => {
                           const cell = getCellForDate(empName, d.dateISO)
-                          const def = cell?.code ? shiftsMap[cell.code] : null
-                          const hasDayIssue = empAudit?.issues?.some(iss => iss.dateISO === d.dateISO)
-
                           return (
                             <td
                               key={d.dateISO}
-                              onClick={() => handleCellClick(empName, d)}
-                              onContextMenu={(e) => {
+                              onClick={() => {
                                 if (!canEdit) return
-                                e.preventDefault()
-                                const fallbackCode = cell?.code || meta.defaultShift || 'M'
-                                const fDef = shiftsMap[fallbackCode] || shiftsMap.M
-                                setEditingCell({
+                                setPickerCell({
                                   empName,
-                                  dateISO: d.dateISO,
-                                  dowFull: d.dowFull,
-                                  code: fallbackCode,
-                                  start: cell?.start ?? fDef.start ?? '',
-                                  end: cell?.end ?? fDef.end ?? '',
-                                  breakMin: cell?.breakMin ?? fDef.breakMin ?? 60,
-                                  note: cell?.note || ''
+                                  dayObj: d,
+                                  currentCode: cell?.code || savedShift
                                 })
                               }}
-                              title={canEdit ? 'Clique para aplicar o pincel (ou botão direito para editar horário exato)' : ''}
-                              className={`p-1.5 border-r border-slate-200/80 align-middle select-none ${
-                                canEdit ? 'cursor-pointer' : ''
-                              } ${d.isSunday ? 'bg-amber-50/25' : ''} ${!d.inCurrentMonth ? 'opacity-65' : ''}`}
+                              className={`p-1.5 border-r border-slate-200/70 select-none ${
+                                canEdit ? 'cursor-pointer hover:brightness-95 transition' : ''
+                              } ${d.isSunday ? 'bg-amber-50/20' : ''}`}
                             >
-                              {def ? (
-                                <div
-                                  className={`rounded-xl border px-2 py-2 text-center transition relative ${def.bgClass} ${
-                                    hasDayIssue ? 'ring-2 ring-rose-500' : ''
-                                  } ${canEdit ? 'hover:brightness-95' : ''}`}
-                                >
-                                  {hasDayIssue && (
-                                    <span
-                                      className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] flex items-center justify-center font-black shadow"
-                                      title="Alerta trabalhista neste dia"
-                                    >
-                                      !
-                                    </span>
-                                  )}
-                                  <div className="text-xs font-black flex items-center justify-center gap-1">
-                                    <span>{def.icon}</span>
-                                    <span>{def.short}</span>
-                                  </div>
-                                  {def.isWork ? (
-                                    <div className="text-[11px] font-bold opacity-90 mt-0.5 tracking-tight">
-                                      {cell.start || def.start}–{cell.end || def.end}
-                                    </div>
-                                  ) : (
-                                    <div className="text-[10px] font-semibold opacity-80 mt-0.5">
-                                      Descanso
-                                    </div>
-                                  )}
-                                  {cell.note && (
-                                    <div className="text-[10px] italic truncate mt-0.5 opacity-80" title={cell.note}>
-                                      💬 {cell.note}
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                <div
-                                  className={`h-[54px] rounded-xl border border-dashed border-slate-200 flex items-center justify-center text-slate-300 text-xs font-semibold ${
-                                    canEdit ? 'hover:border-indigo-300 hover:text-indigo-400 hover:bg-indigo-50/30' : ''
-                                  }`}
-                                >
-                                  {canEdit ? '+ Definir' : '—'}
-                                </div>
-                              )}
+                              {renderSimpleShiftCard(cell, d.isSunday)}
                             </td>
                           )
                         })}
 
-                        {/* Coluna de Resumo Semanal 5x2 */}
-                        <td className="px-3 py-2.5 text-center bg-slate-50/80">
-                          <div className="inline-flex flex-col items-center gap-0.5">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[11px] font-black ${
-                                wkWork === 0 && wkRest === 0
-                                  ? 'bg-slate-200 text-slate-600'
-                                  : weekBalanced
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : 'bg-rose-100 text-rose-800'
-                              }`}
-                            >
-                              {wkWork}×{wkRest} ({wkRest} folga{wkRest === 1 ? '' : 's'})
-                            </span>
-                            <span className="text-[11px] font-bold text-slate-600">
-                              {formatMinutesDuration(wkNetMin)} / {weeklyHoursCap}h
-                            </span>
+                        {/* Contagem Simples 5x2 */}
+                        <td className="px-3 py-3 text-center bg-slate-50/60">
+                          <div
+                            className={`inline-block px-2.5 py-1 rounded-xl text-xs font-black ${
+                              ok5x2
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-rose-100 text-rose-800'
+                            }`}
+                          >
+                            {workCount} trab • {offCount} folga{offCount === 1 ? '' : 's'}
                           </div>
                         </td>
                       </tr>
@@ -1029,65 +734,34 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                   })}
                 </tbody>
 
-                {/* RODAPÉ: TERMÔMETRO DE COBERTURA DIÁRIA DA LOJA */}
+                {/* RESUMO DE QUEM ESTÁ NA LOJA EM CADA DIA */}
                 <tfoot>
                   <tr className="bg-slate-900 text-white">
-                    <td className="sticky left-0 z-10 bg-slate-900 px-4 py-3 border-r border-slate-700">
-                      <div className="text-xs font-black uppercase tracking-wider text-indigo-300">
-                        🏪 Cobertura Diária
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        Mínimo ideal: {minDailyStaff} na loja
-                      </div>
+                    <td className="sticky left-0 z-10 bg-slate-900 px-4 py-3 text-xs font-black uppercase text-indigo-200 border-r border-slate-700">
+                      👥 Pessoas Trabalhando
                     </td>
                     {activeWeek.days.map((d) => {
                       let working = 0
-                      let resting = 0
-                      const byS = { P: 0, M: 0, I: 0, T: 0 }
+                      let off = 0
                       rosterNames.forEach((emp) => {
                         const c = getCellForDate(emp, d.dateISO)
                         if (!c?.code) return
-                        if (shiftsMap[c.code]?.isWork) {
-                          working++
-                          if (byS[c.code] !== undefined) byS[c.code]++
-                        } else {
-                          resting++
-                        }
+                        if (shiftsMap[c.code]?.isWork) working++
+                        else off++
                       })
-                      const hasAny = working + resting > 0
-                      const low = hasAny && rosterNames.length >= 2 && working < minDailyStaff
-
                       return (
-                        <td
-                          key={d.dateISO}
-                          className={`px-2 py-2.5 text-center border-r border-slate-800 ${
-                            low ? 'bg-rose-950/90' : ''
-                          }`}
-                        >
-                          {!hasAny ? (
-                            <span className="text-xs text-slate-500">—</span>
-                          ) : (
-                            <div className="space-y-0.5">
-                              <div
-                                className={`text-xs font-black ${
-                                  low ? 'text-rose-300' : 'text-emerald-300'
-                                }`}
-                              >
-                                👥 {working} trab • 🏖️ {resting}
-                              </div>
-                              <div className="text-[10px] text-slate-300 flex items-center justify-center gap-1.5 flex-wrap">
-                                {byS.P > 0 && <span>🍞{byS.P}</span>}
-                                {byS.M > 0 && <span>🌅{byS.M}</span>}
-                                {byS.I > 0 && <span>☀️{byS.I}</span>}
-                                {byS.T > 0 && <span>🌙{byS.T}</span>}
-                              </div>
-                            </div>
-                          )}
+                        <td key={d.dateISO} className="px-2 py-3 text-center border-r border-slate-800">
+                          <div className="text-xs font-black text-emerald-300">
+                            {working} na loja
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {off} de folga
+                          </div>
                         </td>
                       )
                     })}
-                    <td className="px-3 py-2.5 text-center text-[11px] font-bold text-slate-300">
-                      Domingos 50/50
+                    <td className="px-3 py-3 text-center text-xs font-bold text-emerald-300">
+                      Escala 5x2
                     </td>
                   </tr>
                 </tfoot>
@@ -1095,288 +769,148 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
             </div>
           </div>
         ) : (
-          /* ================= VISÃO MENSAL COMPLETA (1 A 30/31) ================= */
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden print:border-slate-400">
+          /* VISÃO DO MÊS INTEIRO (RESUMIDA E FÁCIL) */
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-100 border-b border-slate-200">
-                    <th className="sticky left-0 z-20 bg-slate-100 px-3 py-3 text-left font-black text-slate-700 min-w-[165px] border-r border-slate-200">
-                      Colaborador
+                    <th className="sticky left-0 z-20 bg-slate-100 px-3 py-3 text-left font-black text-slate-700 min-w-[150px] border-r border-slate-200">
+                      Funcionário
                     </th>
-                    {monthDays.map((d) => {
-                      const isToday = d.dateISO === todayISO
-                      return (
-                        <th
-                          key={d.dateISO}
-                          className={`px-1 py-2 text-center min-w-[38px] border-r border-slate-200/70 ${
-                            isToday
-                              ? 'bg-indigo-600 text-white'
-                              : d.isSunday
-                              ? 'bg-amber-100/90 text-amber-950'
-                              : d.isSaturday
-                              ? 'bg-slate-200/60 text-slate-700'
-                              : 'text-slate-600'
-                          }`}
-                        >
-                          <div className="text-[9px] uppercase font-bold opacity-80">{d.dowShort.slice(0, 3)}</div>
-                          <div className="text-xs font-black">{String(d.dayNum).padStart(2, '0')}</div>
-                        </th>
-                      )
-                    })}
-                    <th className="px-3 py-2 text-center font-black text-slate-700 min-w-[110px] bg-slate-100">
-                      Mês (Trab/Folga)
-                    </th>
+                    {monthDays.map((d) => (
+                      <th
+                        key={d.dateISO}
+                        className={`px-1 py-2 text-center min-w-[36px] border-r border-slate-200 ${
+                          d.isSunday ? 'bg-amber-100 text-amber-950' : 'text-slate-600'
+                        }`}
+                      >
+                        <div className="text-[9px] font-bold uppercase">{d.dowShort}</div>
+                        <div className="font-black">{String(d.dayNum).padStart(2, '0')}</div>
+                      </th>
+                    ))}
                   </tr>
                 </thead>
-
                 <tbody className="divide-y divide-slate-200">
-                  {rosterNames.map((empName) => {
-                    const empAudit = audit.perEmployee[empName]
-                    const isMe = !isManager && currentUser && empName.toLowerCase() === currentUser.toLowerCase()
-                    return (
-                      <tr key={empName} className={isMe ? 'bg-indigo-50/40' : 'hover:bg-slate-50'}>
-                        <td className="sticky left-0 z-10 bg-white px-3 py-2.5 font-extrabold text-slate-900 border-r border-slate-200 whitespace-nowrap">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="truncate max-w-[125px]">{empName}</span>
-                            {empAudit && !audit.isEmpty && (
-                              <span title={empAudit.isCompliant ? '100% dentro da Lei 5x2' : `${empAudit.issues.length} alerta(s)`}>
-                                {empAudit.isCompliant ? '✅' : '⚠️'}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-
-                        {monthDays.map((d) => {
-                          const cell = currentMonthDoc.assignments?.[empName]?.[d.dateISO]
-                          const def = cell?.code ? shiftsMap[cell.code] : null
-                          const hasIssue = empAudit?.issues?.some(i => i.dateISO === d.dateISO)
-                          return (
-                            <td
-                              key={d.dateISO}
-                              onClick={() => handleCellClick(empName, d)}
-                              title={
-                                def
-                                  ? `${empName} • ${d.dowFull} ${formatShortDayBR(d.dateISO)}: ${def.label} ${
-                                      def.isWork ? `(${cell.start || def.start}–${cell.end || def.end})` : ''
-                                    }`
-                                  : `${empName} • ${formatShortDayBR(d.dateISO)}`
-                              }
-                              className={`p-0.5 text-center border-r border-slate-100 select-none ${
-                                canEdit ? 'cursor-pointer' : ''
-                              } ${d.isSunday ? 'bg-amber-50/30' : ''}`}
-                            >
-                              {def ? (
-                                <div
-                                  className={`h-8 rounded-lg border text-[10px] font-black flex flex-col items-center justify-center leading-none ${
-                                    def.bgClass
-                                  } ${hasIssue ? 'ring-2 ring-rose-500' : ''}`}
-                                >
-                                  <span>{def.icon}</span>
-                                  <span className="text-[8px] mt-0.5">{def.code}</span>
-                                </div>
-                              ) : (
-                                <div className="h-8 rounded-lg border border-dashed border-slate-100 flex items-center justify-center text-slate-300 text-[10px]">
-                                  ·
-                                </div>
-                              )}
-                            </td>
-                          )
-                        })}
-
-                        <td className="px-2.5 py-2 text-center bg-slate-50 whitespace-nowrap">
-                          {empAudit ? (
-                            <div className="text-[11px] font-bold text-slate-700">
-                              <span className="text-indigo-700">{empAudit.workDaysMonth}d</span>
-                              {' / '}
-                              <span className="text-emerald-700">{empAudit.restDaysMonth}f</span>
-                              <div className="text-[10px] text-slate-500">
-                                🌴 {empAudit.sundaysOffMonth} dom off • {empAudit.totalHoursFormatted}
+                  {rosterNames.map((empName) => (
+                    <tr key={empName}>
+                      <td className="sticky left-0 z-10 bg-white px-3 py-2.5 font-black text-slate-900 border-r border-slate-200">
+                        {empName}
+                      </td>
+                      {monthDays.map((d) => {
+                        const c = currentMonthDoc.assignments?.[empName]?.[d.dateISO]
+                        const def = c?.code ? shiftsMap[c.code] : null
+                        const isWork = def?.isWork
+                        return (
+                          <td
+                            key={d.dateISO}
+                            onClick={() => {
+                              if (!canEdit) return
+                              setPickerCell({ empName, dayObj: d, currentCode: c?.code || 'M' })
+                            }}
+                            className={`p-0.5 text-center border-r border-slate-100 ${canEdit ? 'cursor-pointer' : ''}`}
+                          >
+                            {def ? (
+                              <div
+                                className={`h-8 rounded-lg flex items-center justify-center font-black text-[10px] ${
+                                  isWork
+                                    ? 'bg-sky-50 text-sky-900 border border-sky-200'
+                                    : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                }`}
+                              >
+                                {isWork ? def.icon : '🏖️'}
                               </div>
-                            </div>
-                          ) : '—'}
-                        </td>
-                      </tr>
-                    )
-                  })}
+                            ) : (
+                              <span className="text-slate-300">-</span>
+                            )}
+                          </td>
+                        )
+                      })}
+                    </tr>
+                  ))}
                 </tbody>
-
-                <tfoot>
-                  <tr className="bg-slate-900 text-white text-[10px] font-bold">
-                    <td className="sticky left-0 z-10 bg-slate-900 px-3 py-2 border-r border-slate-700">
-                      👥 Na Loja / Dia
-                    </td>
-                    {monthDays.map((d) => {
-                      const cov = audit.dailyCoverage[d.dateISO]
-                      return (
-                        <td
-                          key={d.dateISO}
-                          className={`py-2 text-center border-r border-slate-800 ${
-                            cov?.isUnderstaffed ? 'bg-rose-900 text-rose-200' : 'text-emerald-300'
-                          }`}
-                        >
-                          {cov ? cov.working : 0}
-                        </td>
-                      )
-                    })}
-                    <td className="px-2 py-2 text-center text-slate-300">
-                      Mín: {minDailyStaff}/dia
-                    </td>
-                  </tr>
-                </tfoot>
               </table>
             </div>
           </div>
         )}
+      </main>
 
-        {/* LEGENDA DE TURNOS (TAMBÉM APARECE NA IMPRESSÃO A4) */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="font-black text-slate-700 uppercase">Legenda:</span>
-            {['P', 'M', 'I', 'T', 'F', 'FD', 'FE', 'AT'].map((code) => {
-              const def = shiftsMap[code]
-              if (!def) return null
-              return (
-                <span key={code} className="inline-flex items-center gap-1 font-semibold text-slate-700">
-                  <span>{def.icon}</span>
-                  <strong>{def.short}:</strong>
-                  <span>{def.label}</span>
-                  {def.isWork && <span className="text-slate-500">({def.start}–{def.end})</span>}
-                </span>
-              )
-            })}
-          </div>
-          <div className="text-[11px] text-slate-400 font-medium">
-            Intervalo intrajornada padrão: 1h de refeição • Descanso interjornada mínimo: 11h
-          </div>
-        </div>
-      </div>
-
-      {/* MODAL DE EDIÇÃO INDIVIDUAL DE HORÁRIO / OBSERVAÇÃO DA CÉLULA */}
-      {editingCell && canEdit && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+      {/* JANELINHA SUPER SIMPLES AO CLICAR EM UM DIA (4 BOTÕES GRANDES!) */}
+      {pickerCell && canEdit && (
+        <div
+          onClick={() => setPickerCell(null)}
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-sm w-full p-5 shadow-2xl space-y-4"
+          >
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-lg font-black text-slate-900">
-                  ✏️ Ajustar Dia — {editingCell.empName}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  {editingCell.dowFull}, {formatShortDayBR(editingCell.dateISO)}
-                </p>
+                <div className="text-xs font-bold uppercase text-indigo-600">
+                  {pickerCell.dayObj.dowFull} • {formatShortDayBR(pickerCell.dayObj.dateISO)}
+                </div>
+                <h3 className="text-lg font-black text-slate-900">{pickerCell.empName}</h3>
               </div>
               <button
-                onClick={() => setEditingCell(null)}
-                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold cursor-pointer"
+                onClick={() => setPickerCell(null)}
+                className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 font-bold text-slate-600 cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Tipo de Turno / Folga</label>
-                <select
-                  value={editingCell.code}
-                  onChange={(e) => {
-                    const nextCode = e.target.value
-                    const def = shiftsMap[nextCode]
-                    setEditingCell(prev => ({
-                      ...prev,
-                      code: nextCode,
-                      start: def?.isWork ? def.start : '',
-                      end: def?.isWork ? def.end : '',
-                      breakMin: def?.isWork ? def.breakMin : 0
-                    }))
-                  }}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold text-slate-800"
-                >
-                  {Object.values(shiftsMap).map(def => (
-                    <option key={def.code} value={def.code}>
-                      {def.icon} {def.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {shiftsMap[editingCell.code]?.isWork && (
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Entrada</label>
-                    <input
-                      type="time"
-                      value={editingCell.start}
-                      onChange={(e) => setEditingCell(prev => ({ ...prev, start: e.target.value }))}
-                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm font-bold"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Saída</label>
-                    <input
-                      type="time"
-                      value={editingCell.end}
-                      onChange={(e) => setEditingCell(prev => ({ ...prev, end: e.target.value }))}
-                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm font-bold"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Almoço (min)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      max="180"
-                      value={editingCell.breakMin}
-                      onChange={(e) => setEditingCell(prev => ({ ...prev, breakMin: Number(e.target.value) || 0 }))}
-                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-sm font-bold"
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Observação (opcional)</label>
-                <input
-                  type="text"
-                  placeholder="Ex.: Troca de turno, cobertura de evento..."
-                  value={editingCell.note}
-                  onChange={(e) => setEditingCell(prev => ({ ...prev, note: e.target.value }))}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between pt-2">
+            <div className="grid grid-cols-1 gap-2.5">
               <button
-                onClick={() => {
-                  persistCellChange(editingCell.empName, editingCell.dateISO, null)
-                  setEditingCell(null)
-                }}
-                className="px-3.5 py-2 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-50 cursor-pointer"
+                onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'F')}
+                className="w-full py-3.5 px-4 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white font-black text-sm flex items-center justify-between shadow cursor-pointer transition"
               >
-                🗑️ Limpar dia
+                <span>🏖️ DAR FOLGA NESTE DIA</span>
+                <span className="text-xs font-semibold opacity-90">Descanso</span>
               </button>
-              <div className="flex items-center gap-2">
+
+              <button
+                onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'M')}
+                className="w-full py-3 px-4 rounded-2xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-950 font-black text-sm flex items-center justify-between cursor-pointer transition"
+              >
+                <span>🌅 Trabalhar de Manhã</span>
+                <span className="text-xs font-bold text-sky-700">
+                  {shiftsMap.M.start} às {shiftsMap.M.end}
+                </span>
+              </button>
+
+              <button
+                onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'T')}
+                className="w-full py-3 px-4 rounded-2xl bg-violet-50 hover:bg-violet-100 border border-violet-200 text-violet-950 font-black text-sm flex items-center justify-between cursor-pointer transition"
+              >
+                <span>🌙 Trabalhar à Tarde / Fechamento</span>
+                <span className="text-xs font-bold text-violet-700">
+                  {shiftsMap.T.start} às {shiftsMap.T.end}
+                </span>
+              </button>
+
+              <button
+                onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'P')}
+                className="w-full py-3 px-4 rounded-2xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-950 font-black text-sm flex items-center justify-between cursor-pointer transition"
+              >
+                <span>🍞 Trabalhar na Padaria</span>
+                <span className="text-xs font-bold text-amber-700">
+                  {shiftsMap.P.start} às {shiftsMap.P.end}
+                </span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
-                  onClick={() => setEditingCell(null)}
-                  className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 cursor-pointer"
+                  onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'FE')}
+                  className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs cursor-pointer"
                 >
-                  Cancelar
+                  ✈️ Férias
                 </button>
                 <button
-                  onClick={() => {
-                    persistCellChange(editingCell.empName, editingCell.dateISO, {
-                      code: editingCell.code,
-                      start: editingCell.start,
-                      end: editingCell.end,
-                      breakMin: Number(editingCell.breakMin) || 0,
-                      note: editingCell.note.trim(),
-                      customHours: true
-                    })
-                    setEditingCell(null)
-                  }}
-                  className="px-5 py-2 rounded-xl text-xs font-black bg-indigo-600 hover:bg-indigo-700 text-white shadow cursor-pointer"
+                  onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'AT')}
+                  className="py-2 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs cursor-pointer"
                 >
-                  Salvar Dia
+                  🏥 Atestado
                 </button>
               </div>
             </div>
@@ -1384,21 +918,19 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         </div>
       )}
 
-      {/* MODAL DE CONFIGURAÇÃO DE TURNOS, COBERTURA MÍNIMA & PERFIL DOS COLABORADORES */}
-      {showConfigModal && canEdit && (
-        <ScheduleConfigModal
-          rosterNames={rosterNames}
-          scheduleConfig={scheduleConfig}
+      {/* MODAL SIMPLES PARA AJUSTAR OS HORÁRIOS DE ENTRADA E SAÍDA DA LOJA */}
+      {showHoursModal && canEdit && (
+        <SimpleHoursModal
           shiftsMap={shiftsMap}
-          minDailyStaff={minDailyStaff}
-          isForbiddenCrossStoreEmployee={isForbiddenCrossStoreEmployee}
-          onClose={() => setShowConfigModal(false)}
-          onSave={async (nextCfg) => {
-            setSaveStatus('saving')
-            await saveScheduleConfig(nextCfg)
-            flashSaved()
-            setShowConfigModal(false)
-            showMiniToast('⚙️ Configurações de turnos e equipe salvas!')
+          scheduleConfig={scheduleConfig}
+          onClose={() => setShowHoursModal(false)}
+          onSave={async (customShifts) => {
+            await saveScheduleConfig({
+              ...scheduleConfig,
+              customShifts
+            })
+            setShowHoursModal(false)
+            notify('⏰ Horários dos turnos atualizados!')
           }}
         />
       )}
@@ -1406,262 +938,79 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   )
 }
 
-function ScheduleConfigModal({
-  rosterNames,
-  scheduleConfig,
-  shiftsMap,
-  minDailyStaff,
-  isForbiddenCrossStoreEmployee,
-  onClose,
-  onSave
-}) {
-  const [minStaff, setMinStaff] = useState(minDailyStaff)
-  const [customShifts, setCustomShifts] = useState(() => {
-    const base = {}
-    ;['P', 'M', 'I', 'T'].forEach((c) => {
-      base[c] = {
-        start: shiftsMap[c]?.start || '06:30',
-        end: shiftsMap[c]?.end || '15:54',
-        breakMin: shiftsMap[c]?.breakMin ?? 60
-      }
-    })
-    return base
+function SimpleHoursModal({ shiftsMap, onClose, onSave }) {
+  const [form, setForm] = useState({
+    M: { start: shiftsMap.M.start, end: shiftsMap.M.end, breakMin: shiftsMap.M.breakMin ?? 60 },
+    T: { start: shiftsMap.T.start, end: shiftsMap.T.end, breakMin: shiftsMap.T.breakMin ?? 60 },
+    P: { start: shiftsMap.P.start, end: shiftsMap.P.end, breakMin: shiftsMap.P.breakMin ?? 60 },
+    I: { start: shiftsMap.I.start, end: shiftsMap.I.end, breakMin: shiftsMap.I.breakMin ?? 60 }
   })
-  const [empMeta, setEmpMeta] = useState(() => {
-    const copy = { ...(scheduleConfig?.employeeMeta || {}) }
-    rosterNames.forEach((name, idx) => {
-      if (!copy[name]) {
-        copy[name] = {
-          gender: inferDefaultGender(name),
-          defaultShift: idx % 2 === 0 ? 'M' : 'T',
-          sector: 'Atendimento'
-        }
-      }
-    })
-    return copy
-  })
-  const [extraNames, setExtraNames] = useState(scheduleConfig?.extraRosterNames || [])
-  const [newExtraName, setNewExtraName] = useState('')
 
-  function handleAddExtra() {
-    const trimmed = newExtraName.trim()
-    if (!trimmed) return
-    if (isForbiddenCrossStoreEmployee?.(trimmed)) {
-      alert('Este nome pertence ao cadastro de outra loja e não pode ser misturado.')
-      return
-    }
-    if (!extraNames.some(n => n.toLowerCase() === trimmed.toLowerCase()) &&
-        !rosterNames.some(n => n.toLowerCase() === trimmed.toLowerCase())) {
-      setExtraNames(prev => [...prev, trimmed])
-      setEmpMeta(prev => ({
-        ...prev,
-        [trimmed]: { gender: inferDefaultGender(trimmed), defaultShift: 'M', sector: 'Atendimento' }
-      }))
-    }
-    setNewExtraName('')
-  }
-
-  const allDisplayNames = Array.from(new Set([...rosterNames, ...extraNames]))
+  const items = [
+    { code: 'M', title: '🌅 Turno da Manhã' },
+    { code: 'T', title: '🌙 Turno da Tarde / Fechamento' },
+    { code: 'P', title: '🍞 Turno da Padaria' },
+    { code: 'I', title: '☀️ Turno Intermediário' }
+  ]
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white rounded-3xl max-w-3xl w-full p-6 shadow-2xl space-y-5 my-8 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-          <div>
-            <h3 className="text-xl font-black text-slate-900">⚙️ Configurar Turnos & Equipe da Escala 5x2</h3>
-            <p className="text-xs text-slate-500">
-              Ajuste os horários padrão de cada turno e o perfil de domingo (Art. 386 CLT) de cada colaborador.
-            </p>
-          </div>
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-lg font-black text-slate-900">⏰ Horários de Entrada e Saída</h3>
           <button
             onClick={onClose}
-            className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+            className="w-8 h-8 rounded-full bg-slate-100 font-bold text-slate-600 cursor-pointer"
           >
             ✕
           </button>
         </div>
 
-        {/* Cobertura Mínima */}
-        <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div className="text-sm font-black text-slate-800">🏪 Cobertura Mínima Diária da Loja</div>
-            <div className="text-xs text-slate-500">
-              O sistema avisa caso algum dia fique com menos colaboradores trabalhando do que este número.
-            </div>
-          </div>
-          <input
-            type="number"
-            min="1"
-            max="30"
-            value={minStaff}
-            onChange={(e) => setMinStaff(Math.max(1, Number(e.target.value) || 1))}
-            className="w-24 rounded-xl border border-slate-300 bg-white px-3 py-2 text-center text-sm font-black"
-          />
-        </div>
-
-        {/* Horários Padrão dos 4 Turnos */}
-        <div className="space-y-2.5">
-          <h4 className="text-xs font-black uppercase tracking-wider text-slate-600">
-            ⏰ Horários Padrão dos Turnos
-          </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {['P', 'M', 'I', 'T'].map((code) => {
-              const def = shiftsMap[code]
-              const val = customShifts[code]
-              return (
-                <div key={code} className="rounded-2xl border border-slate-200 p-3.5 space-y-2">
-                  <div className="text-xs font-black text-slate-800 flex items-center gap-1.5">
-                    <span>{def.icon}</span>
-                    <span>{def.label}</span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-500">Entrada</label>
-                      <input
-                        type="time"
-                        value={val.start}
-                        onChange={(e) =>
-                          setCustomShifts(prev => ({
-                            ...prev,
-                            [code]: { ...prev[code], start: e.target.value }
-                          }))
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-bold"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-500">Saída</label>
-                      <input
-                        type="time"
-                        value={val.end}
-                        onChange={(e) =>
-                          setCustomShifts(prev => ({
-                            ...prev,
-                            [code]: { ...prev[code], end: e.target.value }
-                          }))
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-bold"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-500">Intervalo (m)</label>
-                      <input
-                        type="number"
-                        value={val.breakMin}
-                        onChange={(e) =>
-                          setCustomShifts(prev => ({
-                            ...prev,
-                            [code]: { ...prev[code], breakMin: Number(e.target.value) || 0 }
-                          }))
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-bold"
-                      />
-                    </div>
-                  </div>
+        <div className="space-y-3">
+          {items.map((it) => (
+            <div key={it.code} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="text-xs font-black text-slate-800">{it.title}</div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500">Entra às</label>
+                  <input
+                    type="time"
+                    value={form[it.code].start}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        [it.code]: { ...prev[it.code], start: e.target.value }
+                      }))
+                    }
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm font-bold"
+                  />
                 </div>
-              )
-            })}
-          </div>
-        </div>
-
-        {/* Perfil por Colaborador */}
-        <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-xs font-black uppercase tracking-wider text-slate-600">
-              👥 Turno Fixo & Regra de Domingo por Colaborador
-            </h4>
-            <div className="flex items-center gap-1.5">
-              <input
-                type="text"
-                placeholder="Adicionar colaborador extra..."
-                value={newExtraName}
-                onChange={(e) => setNewExtraName(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleAddExtra()}
-                className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs"
-              />
-              <button
-                onClick={handleAddExtra}
-                className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer"
-              >
-                + Incluir
-              </button>
-            </div>
-          </div>
-
-          <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
-            {allDisplayNames.map((name) => {
-              const m = empMeta[name] || { gender: inferDefaultGender(name), defaultShift: 'M', sector: 'Atendimento' }
-              const isExtra = extraNames.includes(name)
-              return (
-                <div key={name} className="p-3 flex flex-wrap items-center justify-between gap-2 bg-white">
-                  <div className="font-extrabold text-sm text-slate-900 min-w-[130px] flex items-center gap-1.5">
-                    <span>{name}</span>
-                    {isExtra && (
-                      <button
-                        onClick={() => setExtraNames(prev => prev.filter(x => x !== name))}
-                        className="text-[10px] text-rose-500 hover:underline cursor-pointer"
-                        title="Remover nome extra"
-                      >
-                        (remover)
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={m.sector || 'Atendimento'}
-                      onChange={(e) =>
-                        setEmpMeta(prev => ({
-                          ...prev,
-                          [name]: { ...m, sector: e.target.value }
-                        }))
-                      }
-                      className="rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs font-semibold"
-                    >
-                      <option value="Atendimento">🛍️ Atendimento / Balcão</option>
-                      <option value="Caixa">💳 Caixa</option>
-                      <option value="Padaria">🍞 Padaria / Produção</option>
-                      <option value="Cozinha">🥐 Cozinha / Confeitaria</option>
-                      <option value="Gerência">⭐ Apoio / Gerência</option>
-                    </select>
-
-                    <select
-                      value={m.defaultShift || 'M'}
-                      onChange={(e) =>
-                        setEmpMeta(prev => ({
-                          ...prev,
-                          [name]: { ...m, defaultShift: e.target.value }
-                        }))
-                      }
-                      className="rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
-                    >
-                      <option value="P">🍞 Padaria ({customShifts.P.start})</option>
-                      <option value="M">🌅 Abertura ({customShifts.M.start})</option>
-                      <option value="I">☀️ Interm. ({customShifts.I.start})</option>
-                      <option value="T">🌙 Fechamento ({customShifts.T.start})</option>
-                    </select>
-
-                    <select
-                      value={m.gender || 'F'}
-                      onChange={(e) =>
-                        setEmpMeta(prev => ({
-                          ...prev,
-                          [name]: { ...m, gender: e.target.value }
-                        }))
-                      }
-                      className="rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
-                    >
-                      <option value="F">♀ Feminino (Dom. 15/15d - Art. 386)</option>
-                      <option value="M">♂ Masculino (Dom. até 2x1)</option>
-                    </select>
-                  </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500">Sai às</label>
+                  <input
+                    type="time"
+                    value={form[it.code].end}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        [it.code]: { ...prev[it.code], end: e.target.value }
+                      }))
+                    }
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm font-bold"
+                  />
                 </div>
-              )
-            })}
-          </div>
+              </div>
+            </div>
+          ))}
         </div>
 
-        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+        <div className="flex justify-end gap-2 pt-2">
           <button
             onClick={onClose}
             className="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
@@ -1669,18 +1018,10 @@ function ScheduleConfigModal({
             Cancelar
           </button>
           <button
-            onClick={() =>
-              onSave({
-                ...scheduleConfig,
-                minDailyStaff: minStaff,
-                customShifts,
-                employeeMeta: empMeta,
-                extraRosterNames: extraNames
-              })
-            }
-            className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow cursor-pointer"
+            onClick={() => onSave(form)}
+            className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer"
           >
-            💾 Salvar Configurações
+            Salvar Horários
           </button>
         </div>
       </div>
