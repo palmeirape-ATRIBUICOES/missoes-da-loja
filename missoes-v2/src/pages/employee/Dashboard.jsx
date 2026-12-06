@@ -3,14 +3,24 @@ import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../hooks/useAuth'
 import { useStore } from '../../hooks/useStore'
 import { formatCurrency, normalizeWeekKeyLoose, nowHuman } from '../../utils/constants'
+import { localDateISO } from '../../utils/financeUtils'
+import { buildEffectiveShiftsMap } from '../../utils/schedule5x2Utils'
 
 export default function EmployeeDashboard() {
   const { currentUser, store, logout } = useAuth()
-  const { currentWeekKey, globalsOpen, products, getMonthPoints, employees } = useStore()
+  const { currentWeekKey, globalsOpen, products, getMonthPoints, employees, workSchedulesAll, scheduleConfig } = useStore()
   const navigate = useNavigate()
 
   const currentEmp = employees.find(e => e.name === currentUser)
   const points = getMonthPoints(currentUser)
+  const todayISO = localDateISO()
+  const shiftsMap = buildEffectiveShiftsMap(scheduleConfig)
+  const currentMonthDoc = (workSchedulesAll || []).find(d => (d.monthKey || d.id) === todayISO.slice(0, 7))
+  const empKeyInSchedule = Object.keys(currentMonthDoc?.assignments || {}).find(
+    k => k.toLowerCase() === String(currentUser || '').toLowerCase()
+  )
+  const todayShiftCell = empKeyInSchedule ? currentMonthDoc?.assignments?.[empKeyInSchedule]?.[todayISO] : null
+  const todayShiftDef = todayShiftCell?.code ? shiftsMap[todayShiftCell.code] : null
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -80,6 +90,21 @@ export default function EmployeeDashboard() {
 
         {/* Quick actions */}
         <div className="grid grid-cols-2 gap-3">
+          <button
+            onClick={() => navigate('/funcionario/escala')}
+            className="card p-4 text-center hover:bg-indigo-50/60 border-indigo-100 active:scale-95 transition-transform cursor-pointer"
+          >
+            <div className="text-2xl mb-1.5">📅</div>
+            <div className="font-bold text-sm text-gray-900">Minha Escala 5x2</div>
+            <div className="text-[11px] font-semibold text-indigo-600 mt-0.5">
+              {todayShiftDef
+                ? todayShiftDef.isWork
+                  ? `Hoje: ${todayShiftCell.start || todayShiftDef.start}–${todayShiftCell.end || todayShiftDef.end}`
+                  : `Hoje: ${todayShiftDef.icon} ${todayShiftDef.short}`
+                : 'Ver turnos e folgas'}
+            </div>
+          </button>
+
           <button className="card p-4 text-center cursor-not-allowed opacity-50">
             <div className="text-2xl mb-2">📋</div>
             <div className="font-semibold text-sm text-gray-900">Minhas Tarefas</div>

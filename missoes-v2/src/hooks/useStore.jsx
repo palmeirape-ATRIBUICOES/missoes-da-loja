@@ -50,6 +50,8 @@ export function StoreProvider({ children }) {
   const [financeBillsAll, setFinanceBillsAll] = useState([])
   const [financeBudgetsAll, setFinanceBudgetsAll] = useState([])
   const [whatsappLogsAll, setWhatsappLogsAll] = useState([])
+  const [workSchedulesAll, setWorkSchedulesAll] = useState([])
+  const [scheduleConfig, setScheduleConfig] = useState({})
   const [otherStoreRegistry, setOtherStoreRegistry] = useState({ names: [], cpfs: [] })
   const [loading, setLoading] = useState(true)
   // Refs
@@ -141,6 +143,8 @@ export function StoreProvider({ children }) {
     setFinancePayrollAll([])
     setFinanceCreditCardsAll([])
     setFinanceCreditExpensesAll([])
+    setWorkSchedulesAll([])
+    setScheduleConfig({})
 
     // Cross-store employee isolation between Bogados and other stores
     const conflictingStoreIds = storeId === 'loja_bogados'
@@ -211,6 +215,23 @@ export function StoreProvider({ children }) {
     unsubs.push(onSnapshot(cfgRef('labels'), (snap) => {
       setLabelConfig(snap.exists() ? snap.data() : {})
     }))
+
+    // Work Schedule 5x2 settings (store-isolated)
+    unsubs.push(onSnapshot(cfgRef('schedule_settings'), (snap) => {
+      if (cancelled) return
+      setScheduleConfig(snap.exists() ? snap.data() : {})
+    }, (err) => console.warn('schedule_settings snapshot error:', err)))
+
+    // Work Schedules 5x2 monthly documents (store-isolated, visible to manager & employees)
+    const schedQ = query(colRef('state/work_schedules/items'))
+    unsubs.push(onSnapshot(schedQ, (qs) => {
+      if (cancelled) return
+      const docs = qs.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .filter(d => !d.storeId || d.storeId === storeId)
+      docs.sort((a, b) => String(b.monthKey || b.id).localeCompare(String(a.monthKey || a.id)))
+      setWorkSchedulesAll(docs)
+    }, (err) => console.warn('work_schedules snapshot error:', err)))
 
     // Globals
     const globalsQ = query(colRef('globals'), orderBy('createdAt', 'desc'), limit(300))
@@ -1171,6 +1192,36 @@ export function StoreProvider({ children }) {
     await setDoc(ref, data, { merge: true })
   }
 
+  async function saveScheduleConfig(configData) {
+    if (!storeId || !configData) return
+    const clean = JSON.parse(JSON.stringify({
+      ...configData,
+      storeId,
+      updatedBy: currentUser || 'GERENTE',
+      updatedAtMs: Date.now()
+    }))
+    await setDoc(cfgRef('schedule_settings'), { ...clean, updatedAt: serverTimestamp() }, { merge: true })
+  }
+
+  async function saveWorkScheduleMonth(monthKeyStr, scheduleData) {
+    if (!storeId || !monthKeyStr) return
+    const docId = String(monthKeyStr).trim()
+    const ref = doc(db, 'stores', storeId, 'state/work_schedules/items', docId)
+    const clean = JSON.parse(JSON.stringify({
+      id: docId,
+      monthKey: docId,
+      storeId,
+      assignments: scheduleData?.assignments || {},
+      notes: scheduleData?.notes || '',
+      published: scheduleData?.published !== false,
+      updatedBy: currentUser || 'GERENTE',
+      updatedAtMs: Date.now()
+    }))
+    // Replace assignments cleanly while preserving metadata
+    await setDoc(ref, { ...clean, updatedAt: serverTimestamp() })
+    return docId
+  }
+
   return (
     <StoreContext.Provider value={{
       currentWeekKey, setCurrentWeekKey,
@@ -1200,6 +1251,7 @@ export function StoreProvider({ children }) {
       financeBillsAll, saveFinanceBill, deleteFinanceBill, payFinanceBill,
       financeBudgetsAll, saveFinanceBudget, deleteFinanceBudget,
       whatsappLogsAll, saveWhatsappLog, undoWhatsappLog,
+      workSchedulesAll, scheduleConfig, saveWorkScheduleMonth, saveScheduleConfig,
       isForbiddenCrossStoreEmployee,
       cfgRef, stateRef, colRef
     }}>

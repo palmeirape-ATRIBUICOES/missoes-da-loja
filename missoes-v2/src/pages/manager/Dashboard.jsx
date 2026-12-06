@@ -35,6 +35,7 @@ export default function ManagerDashboard() {
     { key: 'produtos', icon: '📦', label: 'Produtos', color: 'from-orange-500 to-orange-600', badge: products.length, action: () => navigate('/gerente/produtos') },
     { key: 'etiquetas', icon: '🏷️', label: 'Etiquetas', color: 'from-pink-500 to-pink-600', action: () => navigate('/gerente/etiquetas') },
     { key: 'equipe', icon: '👥', label: 'Equipe', color: 'from-cyan-500 to-cyan-600', badge: activeEmployees.length, action: () => navigate('/gerente/equipe') },
+    { key: 'escala', icon: '📅', label: 'Escala 5x2', color: 'from-indigo-600 to-blue-700', action: () => navigate('/gerente/escala') },
     { key: 'padaria', icon: '🍞', label: 'Cálculo dos Pães', color: 'from-amber-500 to-amber-600', action: () => navigate('/gerente/padaria') },
     { key: 'contracheques', icon: '💵', label: 'Contracheques', color: 'from-sky-500 to-indigo-600', badge: (contrachequesAll || []).filter(c => c.status === 'pendente').length, action: () => navigate('/gerente/contracheques') },
     { key: 'feedback', icon: '💬', label: 'Feedback', color: 'from-amber-500 to-amber-600', badge: feedbackAll.filter(f => f.status === 'new').length, action: () => navigate('/gerente/feedback') },

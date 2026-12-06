@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useStore } from '../../hooks/useStore'
 import { useAuth } from '../../hooks/useAuth'
 import { doc, setDoc } from 'firebase/firestore'
@@ -13,6 +14,7 @@ async function sha256(str) {
 export default function Team({ onBack }) {
   const { employees, activeEmployees, saveEmployees, getMonthPoints, isForbiddenCrossStoreEmployee } = useStore()
   const { storeId, store } = useAuth()
+  const navigate = useNavigate()
   const [newName, setNewName] = useState('')
   const [newPin, setNewPin] = useState('')
   const [editingPin, setEditingPin] = useState(null)
@@ -78,12 +80,21 @@ export default function Team({ onBack }) {
 
   return (
     <div className="min-h-screen bg-gray-50">
-      <header className="bg-white border-b border-gray-200 px-4 py-3 flex items-center gap-3 sticky top-0 z-10">
-        <button onClick={onBack} className="touch-target w-10 h-10 rounded-xl bg-gray-100 text-lg active:scale-90">←</button>
-        <div>
-          <div className="font-bold text-gray-900">👥 Equipe</div>
-          <div className="text-xs text-gray-500">{activeEmployees.length} ativos de {employees.length}</div>
+      <header className="bg-white border-b border-gray-200 px-4 py-3 flex items-center justify-between gap-3 sticky top-0 z-10">
+        <div className="flex items-center gap-3">
+          <button onClick={onBack} className="touch-target w-10 h-10 rounded-xl bg-gray-100 text-lg active:scale-90">←</button>
+          <div>
+            <div className="font-bold text-gray-900">👥 Equipe</div>
+            <div className="text-xs text-gray-500">{activeEmployees.length} ativos de {employees.length}</div>
+          </div>
         </div>
+        <button
+          onClick={() => navigate('/gerente/escala')}
+          className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold shadow-sm cursor-pointer transition flex items-center gap-1.5"
+        >
+          <span>📅</span>
+          <span>Escala 5x2</span>
+        </button>
       </header>
 
       <main className="max-w-3xl mx-auto p-4 space-y-4">

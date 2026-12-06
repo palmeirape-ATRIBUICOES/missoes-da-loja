@@ -28,6 +28,7 @@ import CustomerOrders from './pages/manager/CustomerOrders'
 import Bakery from './pages/manager/Bakery'
 import ShoppingLists from './pages/manager/ShoppingLists'
 import AdminFinance from './pages/manager/AdminFinance'
+import WorkSchedule from './pages/manager/WorkSchedule'
 
 import { useStore } from './hooks/useStore'
 
@@ -75,6 +76,8 @@ function PDVRoute() {
 }
 function LabelsPage() { const n = useNavigate(); return <LabelsGenerator onBack={() => n('/gerente')} /> }
 function TeamPage() { const n = useNavigate(); return <Team onBack={() => n('/gerente')} /> }
+function WorkSchedulePage() { const n = useNavigate(); const { storeId } = useAuth(); return <WorkSchedule key={`sched_${storeId}`} onBack={() => n('/gerente')} /> }
+function WorkScheduleFuncPage() { const n = useNavigate(); const { storeId } = useAuth(); return <WorkSchedule key={`sched_emp_${storeId}`} readOnly onBack={() => n('/funcionario')} /> }
 function GlobalsPage() { const n = useNavigate(); return <Globals onBack={() => n('/gerente')} /> }
 function TasksPage() { const n = useNavigate(); return <Tasks onBack={() => n('/gerente')} /> }
 function ConfigPage() { const n = useNavigate(); return <Config onBack={() => n('/gerente')} /> }
@@ -135,6 +138,7 @@ function AppRoutes() {
         <Route path="/gerente/produtos" element={isManager ? <ProductsPage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/etiquetas" element={isManager ? <LabelsPage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/equipe" element={isManager ? <TeamPage /> : <Navigate to="/funcionario" />} />
+        <Route path="/gerente/escala" element={isManager ? <WorkSchedulePage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/globais" element={isManager ? <GlobalsPage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/tarefas" element={isManager ? <TasksPage /> : <Navigate to="/funcionario" />} />
         <Route path="/gerente/config" element={isManager ? <ConfigPage /> : <Navigate to="/funcionario" />} />
@@ -153,6 +157,7 @@ function AppRoutes() {
         <Route path="/funcionario/produtos" element={!isManager ? <ProductsPageFunc /> : <Navigate to="/gerente" />} />
         <Route path="/funcionario/padaria" element={!isManager ? <BakeryPageFunc /> : <Navigate to="/gerente" />} />
         <Route path="/funcionario/compras" element={!isManager ? <ShoppingListsPageFunc /> : <Navigate to="/gerente" />} />
+        <Route path="/funcionario/escala" element={!isManager ? <WorkScheduleFuncPage /> : <Navigate to="/gerente" />} />
         <Route path="*" element={<Navigate to={location.pathname.startsWith('/pdv') ? '/pdv' : (isManager ? '/gerente' : '/funcionario')} />} />
       </Routes>
     </StoreProvider>
@@ -161,7 +166,7 @@ function AppRoutes() {
 
 export default function App() {
   useEffect(() => {
-    const CURRENT_VERSION = 'v6.4'
+    const CURRENT_VERSION = 'v6.5'
     const storedVersion = localStorage.getItem('mdl_app_version')
     if (storedVersion !== CURRENT_VERSION) {
       const clearCaches = async () => {
