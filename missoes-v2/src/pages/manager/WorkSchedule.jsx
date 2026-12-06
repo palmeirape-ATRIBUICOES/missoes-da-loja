@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react'
 import { useAuth } from '../../hooks/useAuth'
 import { useStore } from '../../hooks/useStore'
+import { normalizePersonKey } from '../../utils/constants'
 import { localDateISO } from '../../utils/financeUtils'
 import {
   buildEffectiveShiftsMap,
@@ -20,6 +21,7 @@ import {
 export default function WorkSchedule({ onBack, readOnly = false }) {
   const { store, storeLabel, currentUser, isManager } = useAuth()
   const {
+    employees,
     activeEmployees,
     contrachequeEmployees,
     workSchedulesAll,
@@ -42,22 +44,63 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   const [toastMsg, setToastMsg] = useState('')
   const autoFilledMonthsRef = useRef(new Set())
 
-  // Lista única e limpa dos funcionários ativos desta loja
+  // Lista única e sem duplicações (ignora diferenças de acento como "Claudia" vs "Cláudia"
+  // e evita duplicar primeiro nome da aba Equipe com nome completo do Contracheque)
   const rosterNames = useMemo(() => {
-    const mapLower = new Map()
-    ;(activeEmployees || []).forEach((e) => {
-      const n = String(e?.name || '').trim()
-      if (!n || isForbiddenCrossStoreEmployee?.(n)) return
-      if (!mapLower.has(n.toLowerCase())) mapLower.set(n.toLowerCase(), n)
+    const inactiveNorms = new Set()
+    ;(employees || []).forEach((e) => {
+      if (e?.active === false && e?.name) {
+        const nk = normalizePersonKey(e.name)
+        if (nk) {
+          inactiveNorms.add(nk)
+          const parts = nk.split(' ')
+          if (parts.length === 1) inactiveNorms.add(`FIRST:${parts[0]}`)
+        }
+      }
     })
+
+    const result = []
+    const seenFull = new Set()
+    const seenSingleFirst = new Set()
+    const seenAnyFirst = new Map()
+
+    const tryAddName = (rawName, isFromPayroll = false) => {
+      const clean = String(rawName || '').trim().replace(/\s+/g, ' ')
+      if (!clean || isForbiddenCrossStoreEmployee?.(clean)) return
+      const norm = normalizePersonKey(clean)
+      if (!norm) return
+      if (inactiveNorms.has(norm)) return
+      const words = norm.split(' ')
+      const firstWord = words[0]
+      if (inactiveNorms.has(`FIRST:${firstWord}`)) return
+
+      // Evita duplicar mesmo nome com/sem acento ("Claudia" === "Cláudia")
+      if (seenFull.has(norm)) return
+      // Se já existe "Claudia" (nome curto na Equipe) e no Contracheque está "Cláudia Silva", não duplica
+      if (seenSingleFirst.has(firstWord)) return
+      // Se veio do Contracheque como "Cláudia" (1 palavra) e já havia "Cláudia Silva", não duplica
+      if (words.length === 1 && seenAnyFirst.has(firstWord)) return
+      // Ignora usuário genérico "bogados" caso existam nomes reais cadastrados
+      if (isFromPayroll && norm === 'BOGADOS') return
+
+      seenFull.add(norm)
+      if (words.length === 1) seenSingleFirst.add(firstWord)
+      seenAnyFirst.set(firstWord, clean)
+      result.push(clean)
+    }
+
+    ;(activeEmployees || []).forEach((e) => tryAddName(e?.name, false))
     ;(contrachequeEmployees || []).forEach((e) => {
       if (e?.active === false) return
-      const n = String(e?.name || '').trim()
-      if (!n || isForbiddenCrossStoreEmployee?.(n)) return
-      if (!mapLower.has(n.toLowerCase())) mapLower.set(n.toLowerCase(), n)
+      tryAddName(e?.name, true)
     })
-    return Array.from(mapLower.values())
-  }, [activeEmployees, contrachequeEmployees, isForbiddenCrossStoreEmployee])
+
+    // Se houver colaboradores reais além do login genérico "bogados", remove o genérico
+    if (result.length > 1) {
+      return result.filter((n) => normalizePersonKey(n) !== 'BOGADOS')
+    }
+    return result
+  }, [employees, activeEmployees, contrachequeEmployees, isForbiddenCrossStoreEmployee])
 
   const weeklyHoursCap = Number(scheduleConfig?.weeklyHoursCap) || 42
   const employeeMeta = scheduleConfig?.employeeMeta || {}
@@ -81,6 +124,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
 
   const weeks = useMemo(() => getWeeksTouchingMonth(selectedMonth), [selectedMonth])
   const monthDays = useMemo(() => getMonthDays(selectedMonth), [selectedMonth])
+  const activeWeek = weeks[selectedWeekIdx] || weeks[0] || null
 
   // Abre direto na semana de HOJE
   useEffect(() => {
@@ -155,8 +199,6 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     weeklyHoursCap,
     saveWorkScheduleMonth
   ])
-
-  const activeWeek = weeks[selectedWeekIdx] || weeks[0] || null
 
   function notify(msg) {
     setToastMsg(msg)
