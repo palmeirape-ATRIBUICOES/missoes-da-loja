@@ -400,11 +400,13 @@ export function generateSmart5x2Month({
   const weeks = getWeeksTouchingMonth(monthKeyStr)
 
   // Agrupa colaboradores por turno padrão para alternar domingos dentro de cada turno
-  // (evitando que duas pessoas da Abertura ou duas do Fechamento folguem sempre juntas)
+  // (evitando que duas pessoas da Manhã ou duas da Tarde folguem sempre juntas)
+  const assignedDefaultShiftByEmp = {}
   const shiftBuckets = {}
   employeesList.forEach((empName, idx) => {
     const meta = employeeMeta[empName] || {}
     const shiftCode = effectiveShifts[meta.defaultShift]?.isWork ? meta.defaultShift : (idx % 2 === 0 ? 'M' : 'T')
+    assignedDefaultShiftByEmp[empName] = shiftCode
     if (!shiftBuckets[shiftCode]) shiftBuckets[shiftCode] = []
     shiftBuckets[shiftCode].push(empName)
   })
@@ -417,10 +419,7 @@ export function generateSmart5x2Month({
   const msPerWeek = 7 * 24 * 60 * 60 * 1000
 
   orderedEmployees.forEach((empName, globalIdx) => {
-    const meta = employeeMeta[empName] || {}
-    const defaultShift = effectiveShifts[meta.defaultShift]?.isWork
-      ? meta.defaultShift
-      : (globalIdx % 2 === 0 ? 'M' : 'T')
+    const defaultShift = assignedDefaultShiftByEmp[empName] || 'M'
     const shiftDef = effectiveShifts[defaultShift]
 
     // Escolhe o ciclo 5x2 distribuindo as folgas ao longo dos dias da semana

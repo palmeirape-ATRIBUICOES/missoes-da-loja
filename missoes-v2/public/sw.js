@@ -1,4 +1,4 @@
-const CACHE_NAME = 'missoes-loja-v67';
+const CACHE_NAME = 'missoes-loja-v68';
 const ASSETS = [
   './',
   './index.html',
@@ -40,8 +40,10 @@ self.addEventListener('fetch', e => {
     return;
   }
 
+  const isHtmlNav = e.request.mode === 'navigate' || e.request.url.endsWith('.html') || e.request.url.endsWith('/missoes-da-loja/');
+
   e.respondWith(
-    fetch(e.request)
+    fetch(e.request, isHtmlNav ? { cache: 'no-store' } : undefined)
       .then(response => {
         if (response && response.status === 200) {
           const resClone = response.clone();

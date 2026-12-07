@@ -699,7 +699,15 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
 
                 <tbody className="divide-y divide-slate-200">
                   {rosterNames.map((empName, idx) => {
-                    const savedShift = employeeMeta[empName]?.defaultShift || (idx % 2 === 0 ? 'M' : 'T')
+                    // Se o funcionário não tiver turno salvo ainda, detecta o turno predominante já preenchido na semana
+                    let detectedWorkCode = null
+                    activeWeek.days.forEach((d) => {
+                      if (detectedWorkCode) return
+                      const c = getCellForDate(empName, d.dateISO)
+                      if (c?.code && shiftsMap[c.code]?.isWork) detectedWorkCode = c.code
+                    })
+                    const savedShift =
+                      employeeMeta[empName]?.defaultShift || detectedWorkCode || (idx % 2 === 0 ? 'M' : 'T')
                     const isMe = !isManager && currentUser && empName.toLowerCase() === currentUser.toLowerCase()
 
                     let workCount = 0
