@@ -1,4 +1,4 @@
-const CACHE_NAME = 'missoes-loja-v70';
+const CACHE_NAME = 'missoes-loja-v71';
 const ASSETS = [
   './',
   './index.html',

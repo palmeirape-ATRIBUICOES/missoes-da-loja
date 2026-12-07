@@ -554,6 +554,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       M: 'bg-sky-50 border-sky-200 text-sky-950',
       T: 'bg-violet-50 border-violet-200 text-violet-950',
       DM: 'bg-orange-50 border-orange-300 text-orange-950',
+      DMC: 'bg-amber-50 border-amber-300 text-amber-950',
       P: 'bg-amber-50 border-amber-200 text-amber-950',
       I: 'bg-indigo-50 border-indigo-200 text-indigo-950'
     }
@@ -564,6 +565,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         ? 'Tarde'
         : cell.code === 'DM'
         ? 'Domingo'
+        : cell.code === 'DMC'
+        ? 'Cobertura'
         : cell.code === 'P'
         ? 'Padaria'
         : 'Interm.'
@@ -612,7 +615,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 <span>Escala 5x2 — {store?.shortName || storeLabel}</span>
               </h1>
               <p className="text-xs text-slate-500">
-                Funcionamento: <strong>05:40 às {sundayMode === 'until_15' ? `21:00 (Dom até ${sundayCloseTime})` : '21:00'}</strong> • 2 por turno na semana e <strong>3 folgando todo Domingo</strong>.
+                Funcionamento: <strong>05:40 às {sundayMode === 'until_15' ? `21:00 (Dom até ${sundayCloseTime})` : '21:00'}</strong> • {rosterNames.length >= 6 ? 'Cobertura em dupla em todos os turnos.' : '2 por turno na semana (com 5 pessoas falta 1 diária na semana/domingo).'}
               </p>
             </div>
           </div>
@@ -696,6 +699,26 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 })()}
               </div>
             </div>
+
+            {rosterNames.length === 5 && (
+              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950 space-y-1.5">
+                <div className="font-black flex items-center gap-1.5">
+                  <span>📐</span>
+                  <span>Para NUNCA ter ninguém trabalhando sozinha (2+ pessoas o dia inteiro):</span>
+                </div>
+                <p className="leading-relaxed">
+                  Na escala 5×2, 5 funcionárias somam <strong>25 diárias/semana</strong>, mas manter 2 na Manhã + 2 na Tarde exige <strong>26 a 28 diárias/semana</strong>:
+                </p>
+                <ul className="list-disc pl-4 space-y-0.5 font-medium">
+                  <li>
+                    <strong>Opção A (mais econômica):</strong> manter as 5 meninas + <strong>1 Folguista Intermitente</strong> só para Domingo (e opcional Sáb/Seg) — 0 horários sozinha em toda a semana!
+                  </li>
+                  <li>
+                    <strong>Opção B (equipe fixa):</strong> com <strong>6 funcionárias</strong>, ao cadastrar a 6ª na aba Equipe o sistema já distribui sozinho <strong>2+ na Manhã e 2+ na Tarde todos os dias</strong> + <strong>3 no Domingo até {sundayCloseTime}</strong> (2 abrem + 1 cobre os almoços).
+                  </li>
+                </ul>
+              </div>
+            )}
           </div>
         )}
 
@@ -821,6 +844,26 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 </p>
               </div>
             </div>
+
+            {rosterNames.length === 5 && (
+              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950 space-y-1.5">
+                <div className="font-black flex items-center gap-1.5">
+                  <span>📐</span>
+                  <span>Para NUNCA ter ninguém trabalhando sozinha (2+ pessoas o dia inteiro):</span>
+                </div>
+                <p className="leading-relaxed">
+                  Na escala 5×2, 5 funcionárias somam <strong>25 diárias/semana</strong>, mas manter 2 na Manhã + 2 na Tarde exige <strong>26 a 28 diárias/semana</strong>:
+                </p>
+                <ul className="list-disc pl-4 space-y-0.5 font-medium">
+                  <li>
+                    <strong>Opção A (mais econômica):</strong> manter as 5 meninas + <strong>1 Folguista Intermitente</strong> só para Domingo (e opcional Sáb/Seg) — 0 horários sozinha em toda a semana!
+                  </li>
+                  <li>
+                    <strong>Opção B (equipe fixa):</strong> com <strong>6 funcionárias</strong>, ao cadastrar a 6ª na aba Equipe o sistema já distribui sozinho <strong>2+ na Manhã e 2+ na Tarde todos os dias</strong> + <strong>3 no Domingo até {sundayCloseTime}</strong> (2 abrem + 1 cobre os almoços).
+                  </li>
+                </ul>
+              </div>
+            )}
           </div>
         )}
 
@@ -1041,6 +1084,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                       let mCount = 0
                       let tCount = 0
                       let dmCount = 0
+                      let soloRisk = false
                       rosterNames.forEach((emp) => {
                         const c = getCellForDate(emp, d.dateISO)
                         if (!c?.code) return
@@ -1048,15 +1092,24 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                           working++
                           if (c.code === 'M') mCount++
                           if (c.code === 'T') tCount++
-                          if (c.code === 'DM') dmCount++
+                          if (c.code === 'DM' || c.code === 'DMC') dmCount++
                         } else {
                           off++
                         }
                       })
+                      if (!d.isSunday && (mCount < 2 || tCount < 2)) soloRisk = true
+                      if (d.isSunday && sundayMode === 'until_15' && working < 3) soloRisk = true
+                      if (d.isSunday && sundayMode !== 'until_15' && (mCount < 2 || tCount < 2)) soloRisk = true
+
                       return (
-                        <td key={d.dateISO} className="px-2 py-3 text-center border-r border-slate-800">
-                          <div className="text-xs font-black text-emerald-300">
-                            {working} na loja
+                        <td
+                          key={d.dateISO}
+                          className={`px-2 py-3 text-center border-r border-slate-800 ${
+                            soloRisk ? 'bg-amber-950/70' : ''
+                          }`}
+                        >
+                          <div className={`text-xs font-black ${soloRisk ? 'text-amber-300' : 'text-emerald-300'}`}>
+                            {working} na loja {soloRisk ? '⚠️' : '✅'}
                           </div>
                           <div className="text-[10px] font-bold text-slate-300 mt-0.5">
                             {dmCount > 0
@@ -1064,7 +1117,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                               : `🌅 ${mCount} Manhã • 🌙 ${tCount} Tarde`}
                           </div>
                           <div className="text-[10px] text-slate-400">
-                            ({off} de folga)
+                            {soloRisk ? '(turno c/ 1 só)' : `(${off} de folga)`}
                           </div>
                         </td>
                       )

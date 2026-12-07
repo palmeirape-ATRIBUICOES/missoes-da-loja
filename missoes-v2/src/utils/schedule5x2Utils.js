@@ -77,6 +77,9 @@ export function getDefaultShiftsForRegime(weeklyHours = 42, sundayCloseHHMM = '1
   const sunEndMin = hhmmToMinutes(sundayCloseHHMM) ?? (15 * 60)
   const sunSpan = Math.max(0, sunEndMin - openStartMin)
   const sunBreak = sunSpan > 360 ? 60 : sunSpan > 240 ? 15 : 0
+  // Turno Cobertura de Domingo (6h finais para cobrir os 2 almoços sem ninguém ficar sozinho!)
+  const sunCoverStartMin = Math.max(openStartMin, sunEndMin - 360)
+  const sunCoverBreak = (sunEndMin - sunCoverStartMin) > 360 ? 60 : 15
 
   return {
     P: {
@@ -143,6 +146,19 @@ export function getDefaultShiftsForRegime(weeklyHours = 42, sundayCloseHHMM = '1
       bgClass: 'bg-orange-100 text-orange-950 border-orange-300',
       pillClass: 'bg-orange-500 text-white',
       printBg: '#ffedd5'
+    },
+    DMC: {
+      code: 'DMC',
+      short: 'COB',
+      label: `Domingo Cobertura (${minutesToHHMM(sunCoverStartMin)}–${sundayCloseHHMM})`,
+      icon: '🤝',
+      isWork: true,
+      start: minutesToHHMM(sunCoverStartMin), // 09:00
+      end: sundayCloseHHMM || '15:00',
+      breakMin: sunCoverBreak,
+      bgClass: 'bg-amber-100 text-amber-950 border-amber-300',
+      pillClass: 'bg-amber-500 text-white',
+      printBg: '#fef3c7'
     },
     F: {
       code: 'F',
@@ -217,9 +233,14 @@ export function buildEffectiveShiftsMap(scheduleConfig = {}) {
       ...(custom[code] || {})
     }
   })
-  // Garante que DM sempre reflita o horário experimental de domingo configurado
+  // Garante que DM e DMC sempre reflitam o horário experimental de domingo configurado
   merged.DM = {
     ...defaults.DM,
+    end: sundayCloseHHMM
+  }
+  merged.DMC = {
+    ...defaults.DMC,
+    start: defaults.DMC.start,
     end: sundayCloseHHMM
   }
   return merged
@@ -461,6 +482,34 @@ const FIVE_STAFF_UNIVERSAL_5WEEK_MATRIX = [
 ]
 
 /**
+ * Ciclo quinzenal perfeito para 6 colaboradoras (3 Manhã + 3 Tarde):
+ * - Seg a Sáb: SEMPRE no mínimo 2 Manhã + 2 Tarde (Sexta/Sábado chegam a 5 ou 6 pessoas);
+ * - Domingo reduzido (ex.: 05:40 às 15:00): 2 na abertura (DM) + 1 cobertura de almoço (DMC 09:00–15:00),
+ *   garantindo ZERO minutos com apenas 1 pessoa na loja (mesmo nos intervalos!) e 3 folgando no domingo;
+ * - 100% Art. 386 CLT (cada colaboradora trabalha 1 domingo e folga o outro).
+ */
+const SIX_STAFF_ZERO_SOLO_2WEEK_MATRIX = [
+  // Semana Par (A): M0, M1 + T0 no Domingo | M2, T1, T2 de Folga no Domingo
+  [
+    ['F', 'F', 'M', 'M', 'M', 'M', 'DM'],
+    ['M', 'M', 'F', 'F', 'M', 'M', 'DM'],
+    ['M', 'M', 'M', 'M', 'F', 'M', 'FD'],
+    ['F', 'F', 'T', 'T', 'T', 'T', 'DMC'],
+    ['T', 'T', 'F', 'T', 'T', 'T', 'FD'],
+    ['T', 'T', 'T', 'F', 'T', 'T', 'FD']
+  ],
+  // Semana Ímpar (B): M2, T1 + T2 no Domingo | M0, M1, T0 de Folga no Domingo
+  [
+    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
+    ['M', 'F', 'M', 'M', 'M', 'M', 'FD'],
+    ['M', 'M', 'F', 'M', 'F', 'M', 'DM'],
+    ['F', 'T', 'T', 'T', 'T', 'T', 'FD'],
+    ['T', 'F', 'T', 'T', 'T', 'F', 'DM'],
+    ['T', 'T', 'F', 'F', 'T', 'T', 'DMC']
+  ]
+]
+
+/**
  * Gera automaticamente uma Escala 5x2 completa para o mês, equilibrando cobertura diária da loja,
  * mantendo 2 por turno sempre que possível e suportando tanto Domingo até 21:00 quanto
  * Domingo Experimental reduzido (ex.: até 15:00 com 2 trabalhando e 3 folgando automaticamente).
@@ -483,6 +532,70 @@ export function generateSmart5x2Month({
 
   const anchorMonMs = parseISODateUTC('2026-01-05').getTime()
   const msPerWeek = 7 * 24 * 60 * 60 * 1000
+
+  // MODO ESPECIAL ZERO HORÁRIO SOZINHA PARA 6 COLABORADORAS (3 Manhã + 3 Tarde)
+  if (employeesList.length === 6) {
+    const pool = [...employeesList]
+    const takeOne = (predicate) => {
+      const i = pool.findIndex(predicate)
+      if (i >= 0) return pool.splice(i, 1)[0]
+      return pool.shift()
+    }
+    const finalSlots = [
+      takeOne(n => employeeMeta[n]?.defaultShift === 'M'),
+      takeOne(n => employeeMeta[n]?.defaultShift === 'M'),
+      takeOne(n => employeeMeta[n]?.defaultShift === 'M'),
+      takeOne(n => employeeMeta[n]?.defaultShift === 'T'),
+      takeOne(n => employeeMeta[n]?.defaultShift === 'T'),
+      pool[0]
+    ]
+
+    const out6 = {}
+    finalSlots.forEach((empName) => { out6[empName] = {} })
+
+    weeks.forEach((wk) => {
+      const absWeek = Math.round((parseISODateUTC(wk.mondayISO).getTime() - anchorMonMs) / msPerWeek)
+      const cycleWeekIdx = ((absWeek % 2) + 2) % 2
+      const weekPattern = SIX_STAFF_ZERO_SOLO_2WEEK_MATRIX[cycleWeekIdx]
+
+      finalSlots.forEach((empName, slotIdx) => {
+        const rowCodes = weekPattern[slotIdx]
+        wk.days.forEach((dayObj, dayIdx) => {
+          if (!dayObj.inCurrentMonth) return
+          const prevExisting = existingAssignments?.[empName]?.[dayObj.dateISO]
+          if (preserveExcused && prevExisting && (prevExisting.code === 'FE' || prevExisting.code === 'AT')) {
+            out6[empName][dayObj.dateISO] = { ...prevExisting }
+            return
+          }
+
+          let code = rowCodes[dayIdx]
+          if (dayIdx === 6 && sundayMode !== 'until_15') {
+            if (code === 'DM') code = slotIdx < 3 ? 'M' : 'T'
+            if (code === 'DMC') code = 'T'
+          }
+
+          const def = effectiveShifts[code]
+          if (!def || !def.isWork) {
+            out6[empName][dayObj.dateISO] = {
+              code: dayIdx === 6 ? 'FD' : 'F',
+              start: '',
+              end: '',
+              breakMin: 0
+            }
+          } else {
+            out6[empName][dayObj.dateISO] = {
+              code,
+              start: def.start,
+              end: def.end,
+              breakMin: def.breakMin
+            }
+          }
+        })
+      })
+    })
+
+    return out6
+  }
 
   // MODO ESPECIAL OTIMIZADO PARA 5 COLABORADORAS (2 na Manhã + 2 na Tarde + 3 folgando todo Domingo!)
   if (employeesList.length === 5) {
@@ -922,7 +1035,7 @@ export function auditScheduleCompliance({
   monthDays.forEach((d) => {
     let working = 0
     let resting = 0
-    const byShift = { P: 0, M: 0, I: 0, T: 0, DM: 0 }
+    const byShift = { P: 0, M: 0, I: 0, T: 0, DM: 0, DMC: 0 }
     const workingNames = []
     const offNames = []
 
