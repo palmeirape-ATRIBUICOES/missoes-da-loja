@@ -428,58 +428,43 @@ const SAFE_14DAY_5X2_CYCLES = [
 ]
 
 /**
- * Ciclo universal de 5 semanas (35 dias) matematicamente provado para equipe de 5 colaboradoras:
- * - Mantém 2 na Manhã + 2 na Tarde (Terça a Sábado = 4 na loja; Segunda = 3 na loja);
- * - Todo Domingo trabalham APENAS 2 colaboradoras e 3 FOLGAM AUTOMATICAMENTE;
- * - Cada colaboradora trabalha apenas 2 domingos a cada 5 semanas (nunca 2 domingos seguidos — 100% Art. 386 CLT);
- * - Máximo de <= 6 dias seguidos trabalhados em todo o ciclo contínuo;
- * - Seguro tanto para Domingo até 21:00 (1 Manhã + 1 Tarde) quanto para Domingo Experimental até 15:00
- *   (pois quem trabalha no domingo nunca saiu às 21:00 no sábado, garantindo >= 14h de descanso interjornada!).
- *
- * Slots: 0 e 1 = Fixas Manhã | 2 e 3 = Fixas Tarde | 4 = Curinga (cobre Manhã/Tarde p/ manter 2x2)
+ * Matrizes universais de 6 semanas (42 dias) para 5 colaboradoras garantindo:
+ * - SEGUNDA-FEIRA SEMPRE COM 4 PESSOAS (2 Manhã + 2 Tarde);
+ * - Sexta e Sábado SEMPRE com 4 pessoas (2 Manhã + 2 Tarde);
+ * - Apenas 1 dia calmo escolhível (Terça=1, Quarta=2 ou Quinta=3) fica com 3 pessoas (2+1);
+ * - Todo Domingo trabalham 2 e folgam 3 automaticamente;
+ * - Nenhuma colaboradora trabalha 2 domingos seguidos (Art. 386 CLT) e máx. 6 dias seguidos;
+ * - Zero troca Tarde->Manhã sem folga (>= 11h interjornada inclusive se Domingo fechar 15:00).
  */
-const FIVE_STAFF_UNIVERSAL_5WEEK_MATRIX = [
-  // Semana 0
-  [
-    ['F', 'F', 'M', 'M', 'M', 'M', 'M'],
-    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
-    ['T', 'T', 'F', 'T', 'T', 'F', 'T'],
-    ['T', 'T', 'T', 'F', 'T', 'T', 'FD'],
-    ['M', 'M', 'T', 'T', 'F', 'T', 'FD']
+const FIVE_STAFF_MON4_6WEEK_MATRICES = {
+  // quietDay = 1 -> Terça com 3 (Segunda, Quarta, Quinta, Sexta e Sábado com 4!)
+  1: [
+    [['M','F','F','M','M','M','M'], ['M','F','M','M','M','M','FD'], ['T','T','T','F','T','F','T'], ['T','T','T','T','F','T','FD'], ['F','M','M','T','T','T','FD']],
+    [['F','M','M','M','M','M','FD'], ['M','F','F','M','M','M','M'], ['T','T','T','F','T','T','FD'], ['T','T','T','T','F','F','T'], ['M','F','M','T','T','T','FD']],
+    [['F','F','M','M','M','M','M'], ['M','F','M','M','M','M','FD'], ['T','T','F','T','T','T','FD'], ['T','T','T','F','T','T','FD'], ['M','M','T','T','F','F','T']],
+    [['M','F','M','M','M','M','FD'], ['M','F','F','M','M','M','M'], ['T','T','T','F','T','F','T'], ['T','T','T','T','F','T','FD'], ['F','M','M','T','T','T','FD']],
+    [['F','F','M','M','M','M','M'], ['M','F','M','M','M','M','FD'], ['T','T','F','T','T','T','FD'], ['T','T','T','F','T','F','T'], ['M','M','T','T','F','T','FD']],
+    [['F','M','M','M','M','M','FD'], ['M','F','F','M','M','M','M'], ['T','T','T','F','T','T','FD'], ['T','T','T','T','F','T','FD'], ['M','F','M','T','T','F','T']]
   ],
-  // Semana 1
-  [
-    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
-    ['F', 'F', 'M', 'M', 'M', 'M', 'M'],
-    ['T', 'T', 'F', 'T', 'T', 'T', 'FD'],
-    ['T', 'T', 'T', 'F', 'T', 'F', 'T'],
-    ['M', 'M', 'T', 'T', 'F', 'T', 'FD']
+  // quietDay = 2 -> Quarta com 3 (Segunda, Terça, Quinta, Sexta e Sábado com 4!)
+  2: [
+    [['M','F','F','M','M','M','M'], ['M','M','F','M','M','M','FD'], ['T','T','T','F','T','F','T'], ['T','T','T','T','F','T','FD'], ['F','M','M','T','T','T','FD']],
+    [['F','M','M','M','M','M','FD'], ['M','F','F','M','M','M','M'], ['T','T','F','T','T','T','FD'], ['T','T','T','F','T','F','T'], ['M','M','T','T','F','T','FD']],
+    [['F','M','F','M','M','M','M'], ['M','F','M','M','M','M','FD'], ['T','T','F','T','T','T','FD'], ['T','T','T','F','T','T','FD'], ['M','M','T','T','F','F','T']],
+    [['M','M','F','M','M','M','FD'], ['M','F','F','M','M','M','M'], ['T','T','T','F','T','F','T'], ['T','T','T','T','F','T','FD'], ['F','M','M','T','T','T','FD']],
+    [['F','F','M','M','M','M','M'], ['M','M','F','M','M','M','FD'], ['T','T','F','T','T','T','FD'], ['T','T','T','F','T','F','T'], ['M','M','T','T','F','T','FD']],
+    [['F','M','M','M','M','M','FD'], ['M','F','F','M','M','M','M'], ['T','T','F','T','T','T','FD'], ['T','T','T','F','T','T','FD'], ['M','M','T','T','F','F','T']]
   ],
-  // Semana 2
-  [
-    ['F', 'F', 'M', 'M', 'M', 'M', 'M'],
-    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
-    ['T', 'T', 'F', 'T', 'T', 'T', 'FD'],
-    ['T', 'T', 'T', 'F', 'T', 'T', 'FD'],
-    ['M', 'M', 'T', 'T', 'F', 'F', 'T']
-  ],
-  // Semana 3
-  [
-    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
-    ['M', 'F', 'F', 'M', 'M', 'M', 'M'],
-    ['T', 'T', 'T', 'F', 'T', 'F', 'T'],
-    ['T', 'T', 'T', 'T', 'F', 'T', 'FD'],
-    ['F', 'M', 'M', 'T', 'T', 'T', 'FD']
-  ],
-  // Semana 4
-  [
-    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
-    ['M', 'F', 'M', 'M', 'M', 'M', 'FD'],
-    ['T', 'T', 'F', 'T', 'T', 'T', 'FD'],
-    ['T', 'T', 'T', 'F', 'T', 'F', 'T'],
-    ['M', 'M', 'T', 'T', 'F', 'F', 'M']
+  // quietDay = 3 -> Quinta com 3 (Segunda, Terça, Quarta, Sexta e Sábado com 4!)
+  3: [
+    [['M','F','F','M','M','M','M'], ['M','M','M','F','M','M','FD'], ['T','T','T','F','T','F','T'], ['T','T','T','T','F','T','FD'], ['F','M','M','T','T','T','FD']],
+    [['F','M','M','M','M','M','FD'], ['M','F','F','M','M','M','M'], ['T','T','T','F','T','T','FD'], ['T','T','T','F','T','F','T'], ['M','M','M','T','F','T','FD']],
+    [['F','F','M','M','M','M','M'], ['M','M','F','M','M','M','FD'], ['T','T','T','F','T','T','FD'], ['T','T','T','F','T','T','FD'], ['M','M','M','T','F','F','T']],
+    [['M','F','M','M','M','M','FD'], ['M','M','F','F','M','M','M'], ['T','T','T','F','T','F','T'], ['T','T','T','T','F','T','FD'], ['F','M','M','T','T','T','FD']],
+    [['F','F','M','M','M','M','M'], ['M','M','F','M','M','M','FD'], ['T','T','T','F','T','T','FD'], ['T','T','T','F','T','F','T'], ['M','M','M','T','F','T','FD']],
+    [['F','M','M','M','M','M','FD'], ['M','F','M','F','M','M','M'], ['T','T','F','T','T','T','FD'], ['T','T','T','F','T','T','FD'], ['M','M','T','T','F','F','T']]
   ]
-]
+}
 
 /**
  * Ciclo quinzenal perfeito para 6 colaboradoras (3 Manhã + 3 Tarde):
@@ -522,6 +507,7 @@ export function generateSmart5x2Month({
   weeklyHoursCap = 42,
   sundayMode = 'until_21', // 'until_21' | 'until_15'
   sundayCloseTime = '15:00',
+  quietWeekday = 2, // 1=Terça, 2=Quarta, 3=Quinta (Segunda SEMPRE fica com 4!)
   prevMonthAssignments = {},
   existingAssignments = {},
   preserveExcused = true
@@ -637,10 +623,12 @@ export function generateSmart5x2Month({
     const out5 = {}
     finalSlots.forEach((empName) => { out5[empName] = {} })
 
+    const matrix6w = FIVE_STAFF_MON4_6WEEK_MATRICES[quietWeekday] || FIVE_STAFF_MON4_6WEEK_MATRICES[2]
+
     weeks.forEach((wk) => {
       const absWeek = Math.round((parseISODateUTC(wk.mondayISO).getTime() - anchorMonMs) / msPerWeek)
-      const cycleWeekIdx = ((absWeek % 5) + 5) % 5
-      const weekPattern = FIVE_STAFF_UNIVERSAL_5WEEK_MATRIX[cycleWeekIdx]
+      const cycleWeekIdx = ((absWeek % 6) + 6) % 6
+      const weekPattern = matrix6w[cycleWeekIdx]
 
       finalSlots.forEach((empName, slotIdx) => {
         const rowCodes = weekPattern[slotIdx]

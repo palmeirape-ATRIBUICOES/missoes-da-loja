@@ -4,9 +4,11 @@ import { useStore } from '../../hooks/useStore'
 import { normalizePersonKey } from '../../utils/constants'
 import { localDateISO } from '../../utils/financeUtils'
 import {
+  getDefaultShiftsForRegime,
   buildEffectiveShiftsMap,
   computeShiftNetMinutes,
   formatMinutesDuration,
+  hhmmToMinutes,
   getWeeksTouchingMonth,
   getMonthDays,
   getPrevMonthKey,
@@ -133,12 +135,13 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   const weeklyHoursCap = Number(scheduleConfig?.weeklyHoursCap) || 42
   const sundayMode = scheduleConfig?.sundayMode || 'until_21' // 'until_21' | 'until_15'
   const sundayCloseTime = scheduleConfig?.sundayCloseTime || '15:00'
+  const quietWeekday = Number(scheduleConfig?.quietWeekday) || 2 // 1=Terça, 2=Quarta, 3=Quinta
   const employeeMeta = scheduleConfig?.employeeMeta || {}
   const shiftsMap = useMemo(() => buildEffectiveShiftsMap(scheduleConfig), [scheduleConfig])
 
   const rosterSignature = useMemo(
-    () => `v3_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|'),
-    [rosterNames, sundayMode, sundayCloseTime]
+    () => `v4_q${quietWeekday}_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|'),
+    [rosterNames, quietWeekday, sundayMode, sundayCloseTime]
   )
 
   const prevMonthKey = useMemo(() => getPrevMonthKey(selectedMonth), [selectedMonth])
@@ -209,6 +212,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         weeklyHoursCap,
         sundayMode,
         sundayCloseTime,
+        quietWeekday,
         prevMonthAssignments: rollingPrevAssign,
         existingAssignments: existingAssign,
         preserveExcused: true
@@ -236,6 +240,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     weeklyHoursCap,
     sundayMode,
     sundayCloseTime,
+    quietWeekday,
     saveWorkScheduleMonth
   ])
 
@@ -296,6 +301,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       weeklyHoursCap,
       sundayMode,
       sundayCloseTime,
+      quietWeekday,
       prevMonthAssignments: prevMonthDoc.assignments || {},
       existingAssignments: currentMonthDoc.assignments || {},
       preserveExcused: true
@@ -314,7 +320,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
           shiftsMap,
           weeklyHoursCap,
           sundayMode,
-          sundayCloseTime
+          sundayCloseTime,
+          quietWeekday
         })
         await saveWorkScheduleMonth(nmk, { assignments: nGen, rosterSignature, published: true })
       }
@@ -328,6 +335,90 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     notify('✅ Escala reorganizada automaticamente com sucesso!')
   }
 
+  // Detecta se as funcionárias estão trabalhando abaixo das 42h/semana na semana ativa (perda de horas pagas!)
+  const underHoursSummary = useMemo(() => {
+    if (!activeWeek || rosterNames.length === 0) return null
+    let sumMin = 0
+    let countEmp = 0
+    rosterNames.forEach((emp) => {
+      let empMin = 0
+      let hasWork = false
+      activeWeek.days.forEach((d) => {
+        const c = getCellForDate(emp, d.dateISO)
+        if (c?.code && shiftsMap[c.code]?.isWork) {
+          hasWork = true
+          empMin += computeShiftNetMinutes(c, shiftsMap)
+        }
+      })
+      if (hasWork) {
+        sumMin += empMin
+        countEmp++
+      }
+    })
+    if (countEmp === 0) return null
+    const avgMin = Math.round(sumMin / countEmp)
+    const targetMin = weeklyHoursCap * 60
+    const lostMinPerEmp = Math.max(0, targetMin - avgMin)
+    return {
+      avgMin,
+      targetMin,
+      lostMinPerEmp,
+      isLosingHours: lostMinPerEmp >= 60 // perdendo >= 1h por funcionária na semana
+    }
+  }, [activeWeek, rosterNames, scheduleByMonthMap, shiftsMap, weeklyHoursCap])
+
+  // Corrigir os turnos para 42h cravadas (05:40–15:04 e 11:36–21:00) e aplicar nos dias salvos imediatamente
+  async function handleFixToExact42h(targetCap = 42, nextQuietDay = quietWeekday) {
+    if (!canEdit) return
+    const nextCfg = {
+      ...scheduleConfig,
+      weeklyHoursCap: targetCap,
+      quietWeekday: nextQuietDay,
+      customShifts: {} // zera customizações curtas e aplica os turnos exatos de 42h (8h24/dia)
+    }
+    await saveScheduleConfig(nextCfg)
+
+    const freshShifts = buildEffectiveShiftsMap(nextCfg)
+    const nextSig = `v4_q${nextQuietDay}_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
+    const monthsToRebuild = [selectedMonth]
+    if (activeWeek) {
+      activeWeek.days.forEach((d) => {
+        const mk = d.dateISO.slice(0, 7)
+        if (!monthsToRebuild.includes(mk)) monthsToRebuild.push(mk)
+      })
+    }
+    monthsToRebuild.sort()
+
+    let rollingPrev = prevMonthDoc.assignments || {}
+    for (const mk of monthsToRebuild) {
+      const gen = generateSmart5x2Month({
+        monthKeyStr: mk,
+        employeesList: rosterNames,
+        employeeMeta,
+        shiftsMap: freshShifts,
+        weeklyHoursCap: targetCap,
+        sundayMode,
+        sundayCloseTime,
+        quietWeekday: nextQuietDay,
+        prevMonthAssignments: rollingPrev,
+        existingAssignments: scheduleByMonthMap[mk]?.assignments || {},
+        preserveExcused: true
+      })
+      rollingPrev = gen
+      await saveWorkScheduleMonth(mk, {
+        assignments: gen,
+        rosterSignature: nextSig,
+        published: true
+      })
+    }
+    notify(`⚖️ Turnos corrigidos para ${targetCap}h/sem (05:40–15:04 e 11:36–21:00) e Segunda com 4!`)
+  }
+
+  async function handleChangeQuietWeekday(newQuietDay) {
+    if (!canEdit) return
+    await handleFixToExact42h(weeklyHoursCap, newQuietDay)
+  }
+
   // Alternar Modo de Domingo (21:00 vs Experimental até 15:00) e aplicar na hora!
   async function handleSundayModeUpdate(nextMode, nextCloseTime = sundayCloseTime) {
     if (!canEdit) return
@@ -339,7 +430,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     await saveScheduleConfig(nextCfg)
 
     const updatedShifts = buildEffectiveShiftsMap(nextCfg)
-    const nextSig = `v3_${nextMode}_${nextCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
+    const nextSig = `v4_q${quietWeekday}_${nextMode}_${nextCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
     const monthsToRebuild = [selectedMonth]
     if (activeWeek) {
       activeWeek.days.forEach((d) => {
@@ -359,6 +450,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         weeklyHoursCap,
         sundayMode: nextMode,
         sundayCloseTime: nextCloseTime,
+        quietWeekday,
         prevMonthAssignments: rollingPrev,
         existingAssignments: scheduleByMonthMap[mk]?.assignments || {},
         preserveExcused: true
@@ -402,6 +494,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         weeklyHoursCap,
         sundayMode,
         sundayCloseTime,
+        quietWeekday,
         prevMonthAssignments: prevMonthDoc.assignments || {},
         existingAssignments: currentMonthDoc.assignments || {},
         preserveExcused: true
@@ -701,22 +794,36 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
             </div>
 
             {rosterNames.length === 5 && (
-              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950 space-y-1.5">
-                <div className="font-black flex items-center gap-1.5">
-                  <span>📐</span>
-                  <span>Para NUNCA ter ninguém trabalhando sozinha (2+ pessoas o dia inteiro):</span>
+              <div className="rounded-2xl bg-indigo-50/70 border border-indigo-200 p-3.5 text-xs text-slate-800 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-black text-indigo-950 flex items-center gap-1.5">
+                    <span>📅</span>
+                    <span>Segunda-feira protegida com 4 funcionárias (2 Manhã + 2 Tarde)!</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-bold text-slate-600">Dia mais calmo (3 pessoas):</span>
+                    {[
+                      { val: 1, label: 'Terça' },
+                      { val: 2, label: 'Quarta' },
+                      { val: 3, label: 'Quinta' }
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        onClick={() => handleChangeQuietWeekday(opt.val)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer transition ${
+                          quietWeekday === opt.val
+                            ? 'bg-indigo-600 text-white shadow-2xs'
+                            : 'bg-white border border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <p className="leading-relaxed">
-                  Na escala 5×2, 5 funcionárias somam <strong>25 diárias/semana</strong>, mas manter 2 na Manhã + 2 na Tarde exige <strong>26 a 28 diárias/semana</strong>:
+                <p className="leading-relaxed text-slate-600">
+                  Com 5 funcionárias na 5×2 (25 diárias/sem), se <strong>Domingo tem 2</strong>, Segunda, Sexta, Sábado e 2 outros dias úteis ficam com <strong>4 pessoas (2+2)</strong> e apenas <strong>1 dia mais tranquilo da semana</strong> fica com 3 (ou contrate <strong>+1 Folguista só para o Domingo</strong> para ter 4 pessoas TODOS os 6 dias de Seg a Sáb).
                 </p>
-                <ul className="list-disc pl-4 space-y-0.5 font-medium">
-                  <li>
-                    <strong>Opção A (mais econômica):</strong> manter as 5 meninas + <strong>1 Folguista Intermitente</strong> só para Domingo (e opcional Sáb/Seg) — 0 horários sozinha em toda a semana!
-                  </li>
-                  <li>
-                    <strong>Opção B (equipe fixa):</strong> com <strong>6 funcionárias</strong>, ao cadastrar a 6ª na aba Equipe o sistema já distribui sozinho <strong>2+ na Manhã e 2+ na Tarde todos os dias</strong> + <strong>3 no Domingo até {sundayCloseTime}</strong> (2 abrem + 1 cobre os almoços).
-                  </li>
-                </ul>
               </div>
             )}
           </div>
@@ -760,6 +867,29 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 ⚡ Ajustar Folgas Sozinho
               </button>
             )}
+          </div>
+        )}
+
+        {/* ALERTA DE HORAS PERDIDAS (QUANDO AS FUNCIONÁRIAS TRABALHAM MENOS DE 42h/SEM) */}
+        {canEdit && underHoursSummary?.isLosingHours && (
+          <div className="bg-rose-50 border-2 border-rose-300 rounded-3xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 print:hidden">
+            <div className="space-y-1">
+              <div className="text-sm sm:text-base font-black text-rose-900 flex items-center gap-2">
+                <span>💸</span>
+                <span>
+                  Atenção: suas funcionárias estão trabalhando apenas ~{formatMinutesDuration(underHoursSummary.avgMin)}/semana (você está pagando por {weeklyHoursCap}h!)
+                </span>
+              </div>
+              <p className="text-xs text-rose-800 leading-relaxed">
+                Cada funcionária está perdendo cerca de <strong>{formatMinutesDuration(underHoursSummary.lostMinPerEmp)} por semana</strong> porque os turnos atuais (<strong>{shiftsMap.M.start}–{shiftsMap.M.end}</strong> e <strong>{shiftsMap.T.start}–{shiftsMap.T.end}</strong>) descontando 1h de almoço somam menos que 8h24/dia. Para fechar <strong>42h cravadas</strong> na 5×2, os turnos devem cruzar no horário do almoço: <strong>Manhã 05:40–15:04</strong> e <strong>Tarde 11:36–21:00</strong>.
+              </p>
+            </div>
+            <button
+              onClick={() => handleFixToExact42h(42, quietWeekday)}
+              className="shrink-0 px-5 py-3 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs sm:text-sm shadow-lg cursor-pointer transition"
+            >
+              ⚖️ Ajustar p/ 42h Cravadas Agora
+            </button>
           </div>
         )}
 
@@ -846,22 +976,36 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
             </div>
 
             {rosterNames.length === 5 && (
-              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950 space-y-1.5">
-                <div className="font-black flex items-center gap-1.5">
-                  <span>📐</span>
-                  <span>Para NUNCA ter ninguém trabalhando sozinha (2+ pessoas o dia inteiro):</span>
+              <div className="rounded-2xl bg-indigo-50/70 border border-indigo-200 p-3.5 text-xs text-slate-800 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-black text-indigo-950 flex items-center gap-1.5">
+                    <span>📅</span>
+                    <span>Segunda-feira protegida com 4 funcionárias (2 Manhã + 2 Tarde)!</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-bold text-slate-600">Dia mais calmo (3 pessoas):</span>
+                    {[
+                      { val: 1, label: 'Terça' },
+                      { val: 2, label: 'Quarta' },
+                      { val: 3, label: 'Quinta' }
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        onClick={() => handleChangeQuietWeekday(opt.val)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer transition ${
+                          quietWeekday === opt.val
+                            ? 'bg-indigo-600 text-white shadow-2xs'
+                            : 'bg-white border border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <p className="leading-relaxed">
-                  Na escala 5×2, 5 funcionárias somam <strong>25 diárias/semana</strong>, mas manter 2 na Manhã + 2 na Tarde exige <strong>26 a 28 diárias/semana</strong>:
+                <p className="leading-relaxed text-slate-600">
+                  Com 5 funcionárias na 5×2 (25 diárias/sem), se <strong>Domingo tem 2</strong>, Segunda, Sexta, Sábado e 2 outros dias úteis ficam com <strong>4 pessoas (2+2)</strong> e apenas <strong>1 dia mais tranquilo da semana</strong> fica com 3 (ou contrate <strong>+1 Folguista só para o Domingo</strong> para ter 4 pessoas TODOS os 6 dias de Seg a Sáb).
                 </p>
-                <ul className="list-disc pl-4 space-y-0.5 font-medium">
-                  <li>
-                    <strong>Opção A (mais econômica):</strong> manter as 5 meninas + <strong>1 Folguista Intermitente</strong> só para Domingo (e opcional Sáb/Seg) — 0 horários sozinha em toda a semana!
-                  </li>
-                  <li>
-                    <strong>Opção B (equipe fixa):</strong> com <strong>6 funcionárias</strong>, ao cadastrar a 6ª na aba Equipe o sistema já distribui sozinho <strong>2+ na Manhã e 2+ na Tarde todos os dias</strong> + <strong>3 no Domingo até {sundayCloseTime}</strong> (2 abrem + 1 cobre os almoços).
-                  </li>
-                </ul>
               </div>
             )}
           </div>
@@ -1375,15 +1519,47 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       {showHoursModal && canEdit && (
         <SimpleHoursModal
           shiftsMap={shiftsMap}
-          scheduleConfig={scheduleConfig}
+          weeklyHoursCap={weeklyHoursCap}
           onClose={() => setShowHoursModal(false)}
           onSave={async (customShifts) => {
-            await saveScheduleConfig({
+            const nextCfg = {
               ...scheduleConfig,
               customShifts
-            })
+            }
+            await saveScheduleConfig(nextCfg)
+
+            // Atualiza imediatamente as células existentes dos turnos no mês visível para a carga horária refletir na hora!
+            const updatedShifts = buildEffectiveShiftsMap(nextCfg)
+            const monthsToUpdate = [selectedMonth]
+            if (activeWeek) {
+              activeWeek.days.forEach((d) => {
+                const mk = d.dateISO.slice(0, 7)
+                if (!monthsToUpdate.includes(mk)) monthsToUpdate.push(mk)
+              })
+            }
+            for (const mk of monthsToUpdate) {
+              const docObj = scheduleByMonthMap[mk]
+              if (!docObj?.assignments) continue
+              const nextAssign = JSON.parse(JSON.stringify(docObj.assignments))
+              Object.keys(nextAssign).forEach((emp) => {
+                Object.keys(nextAssign[emp] || {}).forEach((dt) => {
+                  const cell = nextAssign[emp][dt]
+                  if (cell?.code && updatedShifts[cell.code]?.isWork && cell.code !== 'DM' && cell.code !== 'DMC') {
+                    cell.start = updatedShifts[cell.code].start
+                    cell.end = updatedShifts[cell.code].end
+                    cell.breakMin = updatedShifts[cell.code].breakMin
+                  }
+                })
+              })
+              await saveWorkScheduleMonth(mk, {
+                assignments: nextAssign,
+                rosterSignature: docObj.rosterSignature || rosterSignature,
+                published: true
+              })
+            }
+
             setShowHoursModal(false)
-            notify('⏰ Horários dos turnos atualizados!')
+            notify('⏰ Horários dos turnos aplicados na tabela!')
           }}
         />
       )}
@@ -1391,7 +1567,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   )
 }
 
-function SimpleHoursModal({ shiftsMap, onClose, onSave }) {
+function SimpleHoursModal({ shiftsMap, weeklyHoursCap = 42, onClose, onSave }) {
   const [form, setForm] = useState({
     M: { start: shiftsMap.M.start, end: shiftsMap.M.end, breakMin: shiftsMap.M.breakMin ?? 60 },
     T: { start: shiftsMap.T.start, end: shiftsMap.T.end, breakMin: shiftsMap.T.breakMin ?? 60 },
@@ -1406,17 +1582,42 @@ function SimpleHoursModal({ shiftsMap, onClose, onSave }) {
     { code: 'I', title: '☀️ Turno Intermediário' }
   ]
 
+  function calcWeeklyPreview(entry) {
+    const s = hhmmToMinutes(entry.start)
+    const e = hhmmToMinutes(entry.end)
+    if (s === null || e === null) return 0
+    let span = e - s
+    if (span <= 0) span += 1440
+    const dailyNet = Math.max(0, span - (Number(entry.breakMin) || 0))
+    return dailyNet * 5
+  }
+
+  function applyExactRegime(cap) {
+    const defaults = getDefaultShiftsForRegime(cap)
+    setForm({
+      M: { start: defaults.M.start, end: defaults.M.end, breakMin: defaults.M.breakMin },
+      T: { start: defaults.T.start, end: defaults.T.end, breakMin: defaults.T.breakMin },
+      P: { start: defaults.P.start, end: defaults.P.end, breakMin: defaults.P.breakMin },
+      I: { start: defaults.I.start, end: defaults.I.end, breakMin: defaults.I.breakMin }
+    })
+  }
+
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+        className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-4 my-8"
       >
         <div className="flex items-center justify-between">
-          <h3 className="text-lg font-black text-slate-900">⏰ Horários de Entrada e Saída</h3>
+          <div>
+            <h3 className="text-lg font-black text-slate-900">⏰ Horários de Entrada, Almoço e Saída</h3>
+            <p className="text-xs text-slate-500">
+              Para fechar {weeklyHoursCap}h semanais em 5 dias, cada turno precisa de 8h24 trabalhadas + intervalo.
+            </p>
+          </div>
           <button
             onClick={onClose}
             className="w-8 h-8 rounded-full bg-slate-100 font-bold text-slate-600 cursor-pointer"
@@ -1425,42 +1626,94 @@ function SimpleHoursModal({ shiftsMap, onClose, onSave }) {
           </button>
         </div>
 
+        {/* Botão 1-Clique para não perder nenhuma hora */}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => applyExactRegime(42)}
+            className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer"
+          >
+            ⚖️ Preencher 42h Exatas (05:40–15:04 e 11:36–21:00)
+          </button>
+          <button
+            type="button"
+            onClick={() => applyExactRegime(40)}
+            className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+          >
+            🎯 Meta 40h (8h/dia)
+          </button>
+        </div>
+
         <div className="space-y-3">
-          {items.map((it) => (
-            <div key={it.code} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-              <div className="text-xs font-black text-slate-800">{it.title}</div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-500">Entra às</label>
-                  <input
-                    type="time"
-                    value={form[it.code].start}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        [it.code]: { ...prev[it.code], start: e.target.value }
-                      }))
-                    }
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm font-bold"
-                  />
+          {items.map((it) => {
+            const wkMin = calcWeeklyPreview(form[it.code])
+            const under = wkMin < weeklyHoursCap * 60 - 15
+            const over = wkMin > weeklyHoursCap * 60 + 5
+            return (
+              <div key={it.code} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black text-slate-800">{it.title}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-lg text-[11px] font-black ${
+                      over
+                        ? 'bg-rose-100 text-rose-700'
+                        : under
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    = {formatMinutesDuration(wkMin)}/sem
+                  </span>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-500">Sai às</label>
-                  <input
-                    type="time"
-                    value={form[it.code].end}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        [it.code]: { ...prev[it.code], end: e.target.value }
-                      }))
-                    }
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm font-bold"
-                  />
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500">Entra às</label>
+                    <input
+                      type="time"
+                      value={form[it.code].start}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          [it.code]: { ...prev[it.code], start: e.target.value }
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500">Sai às</label>
+                    <input
+                      type="time"
+                      value={form[it.code].end}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          [it.code]: { ...prev[it.code], end: e.target.value }
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500">Almoço (min)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="120"
+                      value={form[it.code].breakMin}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          [it.code]: { ...prev[it.code], breakMin: Number(e.target.value) || 0 }
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-bold"
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
 
         <div className="flex justify-end gap-2 pt-2">
@@ -1474,7 +1727,7 @@ function SimpleHoursModal({ shiftsMap, onClose, onSave }) {
             onClick={() => onSave(form)}
             className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer"
           >
-            Salvar Horários
+            Salvar e Aplicar na Escala
           </button>
         </div>
       </div>
