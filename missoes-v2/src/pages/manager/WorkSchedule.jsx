@@ -5,6 +5,8 @@ import { normalizePersonKey } from '../../utils/constants'
 import { localDateISO } from '../../utils/financeUtils'
 import {
   buildEffectiveShiftsMap,
+  computeShiftNetMinutes,
+  formatMinutesDuration,
   getWeeksTouchingMonth,
   getMonthDays,
   getPrevMonthKey,
@@ -128,14 +130,16 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       .map((c) => c.name)
   }, [allStoreCandidates, scheduleConfig?.excludedRosterNorms, scheduleConfig?.includedRosterNorms])
 
-  const rosterSignature = useMemo(
-    () => 'v2_' + rosterNames.map(normalizePersonKey).join('|'),
-    [rosterNames]
-  )
-
   const weeklyHoursCap = Number(scheduleConfig?.weeklyHoursCap) || 42
+  const sundayMode = scheduleConfig?.sundayMode || 'until_21' // 'until_21' | 'until_15'
+  const sundayCloseTime = scheduleConfig?.sundayCloseTime || '15:00'
   const employeeMeta = scheduleConfig?.employeeMeta || {}
   const shiftsMap = useMemo(() => buildEffectiveShiftsMap(scheduleConfig), [scheduleConfig])
+
+  const rosterSignature = useMemo(
+    () => `v3_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|'),
+    [rosterNames, sundayMode, sundayCloseTime]
+  )
 
   const prevMonthKey = useMemo(() => getPrevMonthKey(selectedMonth), [selectedMonth])
   const nextMonthKey = useMemo(() => getNextMonthKey(selectedMonth), [selectedMonth])
@@ -203,6 +207,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         employeeMeta,
         shiftsMap,
         weeklyHoursCap,
+        sundayMode,
+        sundayCloseTime,
         prevMonthAssignments: rollingPrevAssign,
         existingAssignments: existingAssign,
         preserveExcused: true
@@ -228,6 +234,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     employeeMeta,
     shiftsMap,
     weeklyHoursCap,
+    sundayMode,
+    sundayCloseTime,
     saveWorkScheduleMonth
   ])
 
@@ -286,6 +294,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       employeeMeta,
       shiftsMap,
       weeklyHoursCap,
+      sundayMode,
+      sundayCloseTime,
       prevMonthAssignments: prevMonthDoc.assignments || {},
       existingAssignments: currentMonthDoc.assignments || {},
       preserveExcused: true
@@ -297,18 +307,16 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         activeWeek.days.map((d) => d.dateISO.slice(0, 7)).filter((mk) => mk !== selectedMonth)
       )
       for (const nmk of neighborMonths) {
-        const nDoc = scheduleByMonthMap[nmk]
-        const nEmpty = !nDoc?.assignments || Object.keys(nDoc.assignments).length === 0
-        if (nEmpty) {
-          const nGen = generateSmart5x2Month({
-            monthKeyStr: nmk,
-            employeesList: rosterNames,
-            employeeMeta,
-            shiftsMap,
-            weeklyHoursCap
-          })
-          await saveWorkScheduleMonth(nmk, { assignments: nGen, rosterSignature, published: true })
-        }
+        const nGen = generateSmart5x2Month({
+          monthKeyStr: nmk,
+          employeesList: rosterNames,
+          employeeMeta,
+          shiftsMap,
+          weeklyHoursCap,
+          sundayMode,
+          sundayCloseTime
+        })
+        await saveWorkScheduleMonth(nmk, { assignments: nGen, rosterSignature, published: true })
       }
     }
 
@@ -320,12 +328,59 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     notify('✅ Escala reorganizada automaticamente com sucesso!')
   }
 
-  // Trocar o turno fixo do funcionário (Manhã / Tarde / Padaria) em 1 clique direto na linha dele!
+  // Alternar Modo de Domingo (21:00 vs Experimental até 15:00) e aplicar na hora!
+  async function handleSundayModeUpdate(nextMode, nextCloseTime = sundayCloseTime) {
+    if (!canEdit) return
+    const nextCfg = {
+      ...scheduleConfig,
+      sundayMode: nextMode,
+      sundayCloseTime: nextCloseTime
+    }
+    await saveScheduleConfig(nextCfg)
+
+    const updatedShifts = buildEffectiveShiftsMap(nextCfg)
+    const nextSig = `v3_${nextMode}_${nextCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
+    const monthsToRebuild = [selectedMonth]
+    if (activeWeek) {
+      activeWeek.days.forEach((d) => {
+        const mk = d.dateISO.slice(0, 7)
+        if (!monthsToRebuild.includes(mk)) monthsToRebuild.push(mk)
+      })
+    }
+    monthsToRebuild.sort()
+
+    let rollingPrev = prevMonthDoc.assignments || {}
+    for (const mk of monthsToRebuild) {
+      const gen = generateSmart5x2Month({
+        monthKeyStr: mk,
+        employeesList: rosterNames,
+        employeeMeta,
+        shiftsMap: updatedShifts,
+        weeklyHoursCap,
+        sundayMode: nextMode,
+        sundayCloseTime: nextCloseTime,
+        prevMonthAssignments: rollingPrev,
+        existingAssignments: scheduleByMonthMap[mk]?.assignments || {},
+        preserveExcused: true
+      })
+      rollingPrev = gen
+      await saveWorkScheduleMonth(mk, {
+        assignments: gen,
+        rosterSignature: nextSig,
+        published: true
+      })
+    }
+
+    notify(
+      nextMode === 'until_15'
+        ? `🧪 Domingo experimental ativado (05:40 às ${nextCloseTime} • 2 trabalham / 3 folgam)!`
+        : '🕘 Domingo até 21:00 ativado (1 Manhã + 1 Tarde • 3 folgam)!'
+    )
+  }
+
+  // Trocar o turno fixo do funcionário (Manhã / Tarde / Curinga) em 1 clique direto na linha dele!
   async function handleChangeEmployeeDefaultShift(empName, newShiftCode) {
     if (!canEdit) return
-    const shiftDef = shiftsMap[newShiftCode]
-    if (!shiftDef) return
-
     const nextMeta = {
       ...employeeMeta,
       [empName]: {
@@ -338,17 +393,44 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       employeeMeta: nextMeta
     })
 
-    // Atualiza automaticamente todos os dias de trabalho deste funcionário no mês atual!
+    if (newShiftCode === 'FLEX' || rosterNames.length === 5) {
+      const rebuilt = generateSmart5x2Month({
+        monthKeyStr: selectedMonth,
+        employeesList: rosterNames,
+        employeeMeta: nextMeta,
+        shiftsMap,
+        weeklyHoursCap,
+        sundayMode,
+        sundayCloseTime,
+        prevMonthAssignments: prevMonthDoc.assignments || {},
+        existingAssignments: currentMonthDoc.assignments || {},
+        preserveExcused: true
+      })
+      await saveWorkScheduleMonth(selectedMonth, {
+        assignments: rebuilt,
+        rosterSignature,
+        published: true
+      })
+      notify(`👍 Perfil de ${empName} atualizado e escala rebalanceada!`)
+      return
+    }
+
+    const shiftDef = shiftsMap[newShiftCode]
+    if (!shiftDef) return
+
     const nextAssignments = JSON.parse(JSON.stringify(currentMonthDoc.assignments || {}))
     if (nextAssignments[empName]) {
       Object.keys(nextAssignments[empName]).forEach((dt) => {
         const c = nextAssignments[empName][dt]
+        const isSun = new Date(dt + 'T12:00:00Z').getUTCDay() === 0
         if (c && shiftsMap[c.code]?.isWork) {
+          const targetCode = isSun && sundayMode === 'until_15' ? 'DM' : newShiftCode
+          const targetDef = shiftsMap[targetCode] || shiftDef
           nextAssignments[empName][dt] = {
-            code: newShiftCode,
-            start: shiftDef.start,
-            end: shiftDef.end,
-            breakMin: shiftDef.breakMin
+            code: targetCode,
+            start: targetDef.start,
+            end: targetDef.end,
+            breakMin: targetDef.breakMin
           }
         }
       })
@@ -471,11 +553,20 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     const colorMap = {
       M: 'bg-sky-50 border-sky-200 text-sky-950',
       T: 'bg-violet-50 border-violet-200 text-violet-950',
+      DM: 'bg-orange-50 border-orange-300 text-orange-950',
       P: 'bg-amber-50 border-amber-200 text-amber-950',
       I: 'bg-indigo-50 border-indigo-200 text-indigo-950'
     }
     const shortTitle =
-      cell.code === 'M' ? 'Manhã' : cell.code === 'T' ? 'Tarde' : cell.code === 'P' ? 'Padaria' : 'Interm.'
+      cell.code === 'M'
+        ? 'Manhã'
+        : cell.code === 'T'
+        ? 'Tarde'
+        : cell.code === 'DM'
+        ? 'Domingo'
+        : cell.code === 'P'
+        ? 'Padaria'
+        : 'Interm.'
 
     return (
       <div
@@ -521,7 +612,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 <span>Escala 5x2 — {store?.shortName || storeLabel}</span>
               </h1>
               <p className="text-xs text-slate-500">
-                Cada funcionário trabalha <strong>5 dias</strong> e tem <strong>2 folgas</strong> toda semana.
+                Funcionamento: <strong>05:40 às {sundayMode === 'until_15' ? `21:00 (Dom até ${sundayCloseTime})` : '21:00'}</strong> • 2 por turno na semana e <strong>3 folgando todo Domingo</strong>.
               </p>
             </div>
           </div>
@@ -649,6 +740,90 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
           </div>
         )}
 
+        {/* PAINEL DE FUNCIONAMENTO & CAMPO EXPERIMENTAL DO DOMINGO */}
+        {canEdit && (
+          <div className="bg-white rounded-3xl border border-slate-200 p-4 sm:p-5 space-y-3 print:hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-black uppercase tracking-wider text-indigo-600">
+                  ⚙️ Simulador de Domingo — {store?.shortName || storeLabel} (Seg a Sáb: 05:40 às 21:00)
+                </div>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  A regulamentação 5x2 <strong>permite os dois formatos abaixo</strong> (nos dois casos trabalham <strong>apenas 2 funcionárias no domingo</strong> e <strong>3 folgam automaticamente</strong>, sem nunca repetir 2 domingos seguidos):
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {/* OPÇÃO 1: DOMINGO NORMAL ATÉ 21:00 */}
+              <div
+                onClick={() => sundayMode !== 'until_21' && handleSundayModeUpdate('until_21')}
+                className={`rounded-2xl border-2 p-3.5 cursor-pointer transition ${
+                  sundayMode === 'until_21'
+                    ? 'border-indigo-600 bg-indigo-50/60 shadow-xs'
+                    : 'border-slate-200 hover:border-slate-300 bg-slate-50/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-black text-sm text-slate-900">
+                    🕘 Domingo Normal: 05:40 às 21:00
+                  </span>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                      sundayMode === 'until_21'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {sundayMode === 'until_21' ? '✓ Ativo agora' : 'Cabe 100% na Lei'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  Trabalham <strong>2 no domingo</strong> (<strong>1 na Manhã</strong> 05:40–15:04 + <strong>1 na Tarde</strong> 11:36–21:00, juntas no almoço) e <strong>3 folgam automaticamente</strong>.
+                </p>
+              </div>
+
+              {/* OPÇÃO 2: EXPERIMENTAL DOMINGO REDUZIDO ATÉ 15:00 (EDITÁVEL) */}
+              <div
+                onClick={() => sundayMode !== 'until_15' && handleSundayModeUpdate('until_15')}
+                className={`rounded-2xl border-2 p-3.5 cursor-pointer transition ${
+                  sundayMode === 'until_15'
+                    ? 'border-orange-500 bg-orange-50/60 shadow-xs'
+                    : 'border-slate-200 hover:border-slate-300 bg-slate-50/40'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-black text-sm text-slate-900 flex items-center gap-1.5">
+                    <span>🧪 Experimental: Domingo até</span>
+                    <input
+                      type="time"
+                      value={sundayCloseTime}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        const val = e.target.value || '15:00'
+                        handleSundayModeUpdate('until_15', val)
+                      }}
+                      className="rounded-xl border border-orange-300 bg-white px-2 py-0.5 text-xs font-black text-orange-900"
+                    />
+                  </span>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                      sundayMode === 'until_15'
+                        ? 'bg-orange-500 text-white'
+                        : 'bg-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {sundayMode === 'until_15' ? '✓ Ativo agora' : 'Clique p/ testar'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  As <strong>2 funcionárias do domingo</strong> entram às <strong>05:40</strong> e encerram às <strong>{sundayCloseTime}</strong>, enquanto as outras <strong>3 folgam automaticamente</strong>.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* BARRA DE NAVEGAÇÃO DA SEMANA */}
         <div className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-2xl border border-slate-200 px-4 py-3 print:hidden">
           <div className="flex items-center gap-2">
@@ -734,35 +909,54 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                         </th>
                       )
                     })}
-                    <th className="px-3 py-3 text-center text-xs font-black uppercase text-slate-600 w-[120px] bg-slate-100">
-                      Na Semana
+                    <th className="px-3 py-3 text-center text-xs font-black uppercase text-slate-600 w-[150px] bg-slate-100">
+                      Carga da Semana
                     </th>
                   </tr>
                 </thead>
 
                 <tbody className="divide-y divide-slate-200">
                   {rosterNames.map((empName, idx) => {
-                    // Se o funcionário não tiver turno salvo ainda, detecta o turno predominante já preenchido na semana
-                    let detectedWorkCode = null
+                    // Identifica se a funcionária faz Manhã fixa, Tarde fixa ou Curinga (Manhã/Tarde)
+                    const codesInWeek = new Set()
                     activeWeek.days.forEach((d) => {
-                      if (detectedWorkCode) return
                       const c = getCellForDate(empName, d.dateISO)
-                      if (c?.code && shiftsMap[c.code]?.isWork) detectedWorkCode = c.code
+                      if (c?.code === 'M' || c?.code === 'T') codesInWeek.add(c.code)
                     })
-                    const savedShift =
-                      employeeMeta[empName]?.defaultShift || detectedWorkCode || (idx % 2 === 0 ? 'M' : 'T')
+                    const autoRoleCode =
+                      codesInWeek.size > 1
+                        ? 'FLEX'
+                        : codesInWeek.has('T')
+                        ? 'T'
+                        : codesInWeek.has('M')
+                        ? 'M'
+                        : idx < 2
+                        ? 'M'
+                        : idx < 4
+                        ? 'T'
+                        : 'FLEX'
+
+                    const savedShift = employeeMeta[empName]?.defaultShift || autoRoleCode
                     const isMe = !isManager && currentUser && empName.toLowerCase() === currentUser.toLowerCase()
 
                     let workCount = 0
                     let offCount = 0
+                    let weekNetMinutes = 0
                     activeWeek.days.forEach((d) => {
                       const c = getCellForDate(empName, d.dateISO)
                       if (c?.code) {
-                        if (shiftsMap[c.code]?.isWork) workCount++
-                        else offCount++
+                        if (shiftsMap[c.code]?.isWork) {
+                          workCount++
+                          weekNetMinutes += computeShiftNetMinutes(c, shiftsMap)
+                        } else {
+                          offCount++
+                        }
                       }
                     })
-                    const ok5x2 = workCount <= 5 && (workCount + offCount < 7 || offCount >= 2)
+                    const ok5x2 =
+                      workCount <= 5 &&
+                      (workCount + offCount < 7 || offCount >= 2) &&
+                      weekNetMinutes <= weeklyHoursCap * 60 + 5
 
                     return (
                       <tr key={empName} className={isMe ? 'bg-indigo-50/40' : 'hover:bg-slate-50/60'}>
@@ -775,14 +969,16 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                               onChange={(e) => handleChangeEmployeeDefaultShift(empName, e.target.value)}
                               className="mt-1.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 cursor-pointer hover:border-indigo-300"
                             >
-                              <option value="M">🌅 Turno Manhã ({shiftsMap.M.start})</option>
-                              <option value="T">🌙 Turno Tarde ({shiftsMap.T.start})</option>
-                              <option value="P">🍞 Turno Padaria ({shiftsMap.P.start})</option>
+                              <option value="M">🌅 Fixa Manhã ({shiftsMap.M.start}–{shiftsMap.M.end})</option>
+                              <option value="T">🌙 Fixa Tarde ({shiftsMap.T.start}–{shiftsMap.T.end})</option>
+                              <option value="FLEX">🔄 Curinga (cobre Manhã/Tarde)</option>
                               <option value="I">☀️ Intermediário ({shiftsMap.I.start})</option>
                             </select>
                           ) : (
                             <div className="text-xs text-slate-500 mt-0.5">
-                              {shiftsMap[savedShift]?.icon} {shiftsMap[savedShift]?.label}
+                              {savedShift === 'FLEX'
+                                ? '🔄 Cobertura Manhã / Tarde'
+                                : `${shiftsMap[savedShift]?.icon || ''} ${shiftsMap[savedShift]?.label || ''}`}
                             </div>
                           )}
                         </td>
@@ -798,7 +994,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                                 setPickerCell({
                                   empName,
                                   dayObj: d,
-                                  currentCode: cell?.code || savedShift
+                                  currentCode: cell?.code || (savedShift === 'FLEX' ? 'M' : savedShift)
                                 })
                               }}
                               className={`p-1.5 border-r border-slate-200/70 select-none ${
@@ -810,10 +1006,16 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                           )
                         })}
 
-                        {/* Contagem Simples 5x2 */}
-                        <td className="px-3 py-3 text-center bg-slate-50/60">
+                        {/* CARGA HORÁRIA TRABALHADA DA SEMANA + FOLGAS */}
+                        <td className="px-3 py-3 text-center bg-slate-50/80">
+                          <div className="text-base font-black text-slate-900 tracking-tight">
+                            ⏱️ {formatMinutesDuration(weekNetMinutes)}
+                          </div>
+                          <div className="text-[10px] font-semibold text-slate-500 mb-1">
+                            limite {weeklyHoursCap}h/sem
+                          </div>
                           <div
-                            className={`inline-block px-2.5 py-1 rounded-xl text-xs font-black ${
+                            className={`inline-block px-2 py-0.5 rounded-lg text-[11px] font-black ${
                               ok5x2
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-rose-100 text-rose-800'
@@ -838,6 +1040,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                       let off = 0
                       let mCount = 0
                       let tCount = 0
+                      let dmCount = 0
                       rosterNames.forEach((emp) => {
                         const c = getCellForDate(emp, d.dateISO)
                         if (!c?.code) return
@@ -845,6 +1048,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                           working++
                           if (c.code === 'M') mCount++
                           if (c.code === 'T') tCount++
+                          if (c.code === 'DM') dmCount++
                         } else {
                           off++
                         }
@@ -855,7 +1059,9 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                             {working} na loja
                           </div>
                           <div className="text-[10px] font-bold text-slate-300 mt-0.5">
-                            🌅 {mCount} Manhã • 🌙 {tCount} Tarde
+                            {dmCount > 0
+                              ? `☀️ ${dmCount} até ${sundayCloseTime}`
+                              : `🌅 ${mCount} Manhã • 🌙 ${tCount} Tarde`}
                           </div>
                           <div className="text-[10px] text-slate-400">
                             ({off} de folga)
@@ -971,6 +1177,18 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 <span>🏖️ DAR FOLGA NESTE DIA</span>
                 <span className="text-xs font-semibold opacity-90">Descanso</span>
               </button>
+
+              {pickerCell.dayObj.isSunday && (
+                <button
+                  onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'DM')}
+                  className="w-full py-3 px-4 rounded-2xl bg-orange-50 hover:bg-orange-100 border border-orange-300 text-orange-950 font-black text-sm flex items-center justify-between cursor-pointer transition"
+                >
+                  <span>☀️ Domingo Reduzido</span>
+                  <span className="text-xs font-bold text-orange-700">
+                    {shiftsMap.DM.start} às {shiftsMap.DM.end}
+                  </span>
+                </button>
+              )}
 
               <button
                 onClick={() => handleSelectCellOption(pickerCell.empName, pickerCell.dayObj.dateISO, 'M')}

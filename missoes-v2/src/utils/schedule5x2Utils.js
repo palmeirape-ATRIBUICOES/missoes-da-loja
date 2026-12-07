@@ -62,15 +62,21 @@ export function formatMinutesDuration(mins) {
   return `${h}h${String(rem).padStart(2, '0')}`
 }
 
-export function getDefaultShiftsForRegime(weeklyHours = 42) {
+export function getDefaultShiftsForRegime(weeklyHours = 42, sundayCloseHHMM = '15:00') {
   const regime = LEGAL_REGIMES_5X2[weeklyHours] || LEGAL_REGIMES_5X2[42]
   const workMin = regime.dailyMinutes // 504 (8h24), 480 (8h00), or 528 (8h48)
   const breakMin = 60
   const spanMin = workMin + breakMin
 
-  // Padaria starts 05:30, Manhã 06:30, Intermediário 09:30, Fechamento ends 21:30
-  const closeEnd = 21 * 60 + 30 // 21:30 so next day 08:30+ or same Tarde has >=11h interjornada
-  const closeStart = closeEnd - spanMin
+  // Funcionamento Loja Maná: Domingo a Domingo das 05:40 às 21:00
+  const openStartMin = 5 * 60 + 40 // 05:40
+  const closeEndMin = 21 * 60 // 21:00
+  const closeStartMin = closeEndMin - spanMin // 11:36 (para 42h / 8h24 + 1h intervalo)
+
+  // Turno Experimental de Domingo Reduzido (ex.: 05:40 às 15:00)
+  const sunEndMin = hhmmToMinutes(sundayCloseHHMM) ?? (15 * 60)
+  const sunSpan = Math.max(0, sunEndMin - openStartMin)
+  const sunBreak = sunSpan > 360 ? 60 : sunSpan > 240 ? 15 : 0
 
   return {
     P: {
@@ -79,8 +85,8 @@ export function getDefaultShiftsForRegime(weeklyHours = 42) {
       label: 'Padaria / Produção',
       icon: '🍞',
       isWork: true,
-      start: '05:30',
-      end: minutesToHHMM(5 * 60 + 30 + spanMin),
+      start: '05:40',
+      end: minutesToHHMM(openStartMin + spanMin),
       breakMin,
       bgClass: 'bg-amber-100 text-amber-900 border-amber-300',
       pillClass: 'bg-amber-500 text-white',
@@ -89,11 +95,11 @@ export function getDefaultShiftsForRegime(weeklyHours = 42) {
     M: {
       code: 'M',
       short: 'MAN',
-      label: 'Abertura / Manhã',
+      label: 'Manhã (Abertura)',
       icon: '🌅',
       isWork: true,
-      start: '06:30',
-      end: minutesToHHMM(6 * 60 + 30 + spanMin),
+      start: minutesToHHMM(openStartMin), // 05:40
+      end: minutesToHHMM(openStartMin + spanMin), // 15:04
       breakMin,
       bgClass: 'bg-sky-100 text-sky-900 border-sky-300',
       pillClass: 'bg-sky-600 text-white',
@@ -105,8 +111,8 @@ export function getDefaultShiftsForRegime(weeklyHours = 42) {
       label: 'Intermediário',
       icon: '☀️',
       isWork: true,
-      start: '09:00',
-      end: minutesToHHMM(9 * 60 + spanMin),
+      start: '08:30',
+      end: minutesToHHMM(8 * 60 + 30 + spanMin),
       breakMin,
       bgClass: 'bg-indigo-100 text-indigo-900 border-indigo-300',
       pillClass: 'bg-indigo-600 text-white',
@@ -114,16 +120,29 @@ export function getDefaultShiftsForRegime(weeklyHours = 42) {
     },
     T: {
       code: 'T',
-      short: 'FECH',
-      label: 'Fechamento / Tarde',
+      short: 'TARDE',
+      label: 'Tarde (Fechamento)',
       icon: '🌙',
       isWork: true,
-      start: minutesToHHMM(closeStart),
-      end: minutesToHHMM(closeEnd),
+      start: minutesToHHMM(closeStartMin), // 11:36
+      end: minutesToHHMM(closeEndMin), // 21:00
       breakMin,
       bgClass: 'bg-violet-100 text-violet-900 border-violet-300',
       pillClass: 'bg-violet-600 text-white',
       printBg: '#ede9fe'
+    },
+    DM: {
+      code: 'DM',
+      short: 'DOM',
+      label: `Domingo (${sundayCloseHHMM})`,
+      icon: '☀️',
+      isWork: true,
+      start: minutesToHHMM(openStartMin), // 05:40
+      end: sundayCloseHHMM || '15:00',
+      breakMin: sunBreak,
+      bgClass: 'bg-orange-100 text-orange-950 border-orange-300',
+      pillClass: 'bg-orange-500 text-white',
+      printBg: '#ffedd5'
     },
     F: {
       code: 'F',
@@ -188,7 +207,8 @@ export function getDefaultShiftsForRegime(weeklyHours = 42) {
 
 export function buildEffectiveShiftsMap(scheduleConfig = {}) {
   const weeklyHours = Number(scheduleConfig?.weeklyHoursCap) || 42
-  const defaults = getDefaultShiftsForRegime(weeklyHours)
+  const sundayCloseHHMM = scheduleConfig?.sundayCloseTime || '15:00'
+  const defaults = getDefaultShiftsForRegime(weeklyHours, sundayCloseHHMM)
   const custom = scheduleConfig?.customShifts || {}
   const merged = {}
   Object.keys(defaults).forEach((code) => {
@@ -197,6 +217,11 @@ export function buildEffectiveShiftsMap(scheduleConfig = {}) {
       ...(custom[code] || {})
     }
   })
+  // Garante que DM sempre reflita o horário experimental de domingo configurado
+  merged.DM = {
+    ...defaults.DM,
+    end: sundayCloseHHMM
+  }
   return merged
 }
 
@@ -382,8 +407,63 @@ const SAFE_14DAY_5X2_CYCLES = [
 ]
 
 /**
+ * Ciclo universal de 5 semanas (35 dias) matematicamente provado para equipe de 5 colaboradoras:
+ * - Mantém 2 na Manhã + 2 na Tarde (Terça a Sábado = 4 na loja; Segunda = 3 na loja);
+ * - Todo Domingo trabalham APENAS 2 colaboradoras e 3 FOLGAM AUTOMATICAMENTE;
+ * - Cada colaboradora trabalha apenas 2 domingos a cada 5 semanas (nunca 2 domingos seguidos — 100% Art. 386 CLT);
+ * - Máximo de <= 6 dias seguidos trabalhados em todo o ciclo contínuo;
+ * - Seguro tanto para Domingo até 21:00 (1 Manhã + 1 Tarde) quanto para Domingo Experimental até 15:00
+ *   (pois quem trabalha no domingo nunca saiu às 21:00 no sábado, garantindo >= 14h de descanso interjornada!).
+ *
+ * Slots: 0 e 1 = Fixas Manhã | 2 e 3 = Fixas Tarde | 4 = Curinga (cobre Manhã/Tarde p/ manter 2x2)
+ */
+const FIVE_STAFF_UNIVERSAL_5WEEK_MATRIX = [
+  // Semana 0
+  [
+    ['F', 'F', 'M', 'M', 'M', 'M', 'M'],
+    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
+    ['T', 'T', 'F', 'T', 'T', 'F', 'T'],
+    ['T', 'T', 'T', 'F', 'T', 'T', 'FD'],
+    ['M', 'M', 'T', 'T', 'F', 'T', 'FD']
+  ],
+  // Semana 1
+  [
+    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
+    ['F', 'F', 'M', 'M', 'M', 'M', 'M'],
+    ['T', 'T', 'F', 'T', 'T', 'T', 'FD'],
+    ['T', 'T', 'T', 'F', 'T', 'F', 'T'],
+    ['M', 'M', 'T', 'T', 'F', 'T', 'FD']
+  ],
+  // Semana 2
+  [
+    ['F', 'F', 'M', 'M', 'M', 'M', 'M'],
+    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
+    ['T', 'T', 'F', 'T', 'T', 'T', 'FD'],
+    ['T', 'T', 'T', 'F', 'T', 'T', 'FD'],
+    ['M', 'M', 'T', 'T', 'F', 'F', 'T']
+  ],
+  // Semana 3
+  [
+    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
+    ['M', 'F', 'F', 'M', 'M', 'M', 'M'],
+    ['T', 'T', 'T', 'F', 'T', 'F', 'T'],
+    ['T', 'T', 'T', 'T', 'F', 'T', 'FD'],
+    ['F', 'M', 'M', 'T', 'T', 'T', 'FD']
+  ],
+  // Semana 4
+  [
+    ['F', 'M', 'M', 'M', 'M', 'M', 'FD'],
+    ['M', 'F', 'M', 'M', 'M', 'M', 'FD'],
+    ['T', 'T', 'F', 'T', 'T', 'T', 'FD'],
+    ['T', 'T', 'T', 'F', 'T', 'F', 'T'],
+    ['M', 'M', 'T', 'T', 'F', 'F', 'M']
+  ]
+]
+
+/**
  * Gera automaticamente uma Escala 5x2 completa para o mês, equilibrando cobertura diária da loja,
- * respeitando o turno padrão de cada colaborador e blindando todas as regras trabalhistas.
+ * mantendo 2 por turno sempre que possível e suportando tanto Domingo até 21:00 quanto
+ * Domingo Experimental reduzido (ex.: até 15:00 com 2 trabalhando e 3 folgando automaticamente).
  */
 export function generateSmart5x2Month({
   monthKeyStr,
@@ -391,15 +471,102 @@ export function generateSmart5x2Month({
   employeeMeta = {},
   shiftsMap = null,
   weeklyHoursCap = 42,
+  sundayMode = 'until_21', // 'until_21' | 'until_15'
+  sundayCloseTime = '15:00',
   prevMonthAssignments = {},
   existingAssignments = {},
   preserveExcused = true
 }) {
-  const effectiveShifts = shiftsMap || getDefaultShiftsForRegime(weeklyHoursCap)
+  const effectiveShifts = shiftsMap || getDefaultShiftsForRegime(weeklyHoursCap, sundayCloseTime)
   const monthDays = getMonthDays(monthKeyStr)
   const weeks = getWeeksTouchingMonth(monthKeyStr)
 
-  // Agrupa colaboradoras por turno padrão para garantir que NUNCA falte gente na Manhã nem na Tarde
+  const anchorMonMs = parseISODateUTC('2026-01-05').getTime()
+  const msPerWeek = 7 * 24 * 60 * 60 * 1000
+
+  // MODO ESPECIAL OTIMIZADO PARA 5 COLABORADORAS (2 na Manhã + 2 na Tarde + 3 folgando todo Domingo!)
+  if (employeesList.length === 5) {
+    // Organiza quem ocupa os slots: [M0, M1, T0, T1, Curinga] respeitando a preferência salva
+    const morningPref = []
+    const afternoonPref = []
+    const flexPref = []
+    employeesList.forEach((name) => {
+      const pref = employeeMeta[name]?.defaultShift
+      if (pref === 'FLEX') flexPref.push(name)
+      else if (pref === 'M') morningPref.push(name)
+      else if (pref === 'T') afternoonPref.push(name)
+    })
+    const assignedSet = new Set([...morningPref, ...afternoonPref, ...flexPref])
+    employeesList.forEach((name) => {
+      if (!assignedSet.has(name)) {
+        if (morningPref.length < 2) morningPref.push(name)
+        else if (afternoonPref.length < 2) afternoonPref.push(name)
+        else flexPref.push(name)
+      }
+    })
+    // Rebalanceia para exatamente 2 Manhã, 2 Tarde e 1 Curinga
+    const ordered5 = [...morningPref, ...flexPref, ...afternoonPref]
+    // Garante que T0, T1 fiquem nos índices 2 e 3 e Curinga no índice 4:
+    const finalSlots = []
+    const pool = [...employeesList]
+    const takeOne = (predicate) => {
+      const i = pool.findIndex(predicate)
+      if (i >= 0) return pool.splice(i, 1)[0]
+      return pool.shift()
+    }
+    finalSlots[0] = takeOne(n => employeeMeta[n]?.defaultShift === 'M')
+    finalSlots[1] = takeOne(n => employeeMeta[n]?.defaultShift === 'M')
+    finalSlots[2] = takeOne(n => employeeMeta[n]?.defaultShift === 'T')
+    finalSlots[3] = takeOne(n => employeeMeta[n]?.defaultShift === 'T')
+    finalSlots[4] = pool[0]
+    void ordered5
+
+    const out5 = {}
+    finalSlots.forEach((empName) => { out5[empName] = {} })
+
+    weeks.forEach((wk) => {
+      const absWeek = Math.round((parseISODateUTC(wk.mondayISO).getTime() - anchorMonMs) / msPerWeek)
+      const cycleWeekIdx = ((absWeek % 5) + 5) % 5
+      const weekPattern = FIVE_STAFF_UNIVERSAL_5WEEK_MATRIX[cycleWeekIdx]
+
+      finalSlots.forEach((empName, slotIdx) => {
+        const rowCodes = weekPattern[slotIdx]
+        wk.days.forEach((dayObj, dayIdx) => {
+          if (!dayObj.inCurrentMonth) return
+          const prevExisting = existingAssignments?.[empName]?.[dayObj.dateISO]
+          if (preserveExcused && prevExisting && (prevExisting.code === 'FE' || prevExisting.code === 'AT')) {
+            out5[empName][dayObj.dateISO] = { ...prevExisting }
+            return
+          }
+
+          let code = rowCodes[dayIdx]
+          // Se estiver no modo experimental Domingo até 15:00, quem trabalha no domingo faz o turno DM (05:40–15:00)
+          if (dayIdx === 6 && sundayMode === 'until_15' && (code === 'M' || code === 'T')) {
+            code = 'DM'
+          }
+
+          const def = effectiveShifts[code]
+          if (!def || !def.isWork) {
+            out5[empName][dayObj.dateISO] = {
+              code: dayIdx === 6 ? 'FD' : 'F',
+              start: '',
+              end: '',
+              breakMin: 0
+            }
+          } else {
+            out5[empName][dayObj.dateISO] = {
+              code,
+              start: def.start,
+              end: def.end,
+              breakMin: def.breakMin
+            }
+          }
+        })
+      })
+    })
+
+    return out5
+  }
   const shiftBuckets = {}
   employeesList.forEach((empName, idx) => {
     const meta = employeeMeta[empName] || {}
@@ -418,10 +585,6 @@ export function generateSmart5x2Month({
 
   const outAssignments = {}
   const orderedEmployees = []
-
-  // Número de semana absoluto a partir de uma segunda-feira âncora (2026-01-05) para continuidade entre meses
-  const anchorMonMs = parseISODateUTC('2026-01-05').getTime()
-  const msPerWeek = 7 * 24 * 60 * 60 * 1000
 
   Object.keys(shiftBuckets).forEach((shiftCode, bucketIdx) => {
     const members = shiftBuckets[shiftCode]
@@ -471,11 +634,13 @@ export function generateSmart5x2Month({
               breakMin: 0
             }
           } else {
+            const appliedCode = dayIdxInWeek === 6 && sundayMode === 'until_15' ? 'DM' : shiftCode
+            const appliedDef = effectiveShifts[appliedCode] || shiftDef
             outAssignments[empName][dayObj.dateISO] = {
-              code: shiftCode,
-              start: shiftDef.start,
-              end: shiftDef.end,
-              breakMin: shiftDef.breakMin
+              code: appliedCode,
+              start: appliedDef.start,
+              end: appliedDef.end,
+              breakMin: appliedDef.breakMin
             }
           }
         })
@@ -757,7 +922,7 @@ export function auditScheduleCompliance({
   monthDays.forEach((d) => {
     let working = 0
     let resting = 0
-    const byShift = { P: 0, M: 0, I: 0, T: 0 }
+    const byShift = { P: 0, M: 0, I: 0, T: 0, DM: 0 }
     const workingNames = []
     const offNames = []
 
