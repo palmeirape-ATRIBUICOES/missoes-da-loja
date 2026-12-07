@@ -399,77 +399,86 @@ export function generateSmart5x2Month({
   const monthDays = getMonthDays(monthKeyStr)
   const weeks = getWeeksTouchingMonth(monthKeyStr)
 
-  // Agrupa colaboradores por turno padrão para alternar domingos dentro de cada turno
-  // (evitando que duas pessoas da Manhã ou duas da Tarde folguem sempre juntas)
-  const assignedDefaultShiftByEmp = {}
+  // Agrupa colaboradoras por turno padrão para garantir que NUNCA falte gente na Manhã nem na Tarde
   const shiftBuckets = {}
   employeesList.forEach((empName, idx) => {
     const meta = employeeMeta[empName] || {}
     const shiftCode = effectiveShifts[meta.defaultShift]?.isWork ? meta.defaultShift : (idx % 2 === 0 ? 'M' : 'T')
-    assignedDefaultShiftByEmp[empName] = shiftCode
     if (!shiftBuckets[shiftCode]) shiftBuckets[shiftCode] = []
     shiftBuckets[shiftCode].push(empName)
   })
 
-  const orderedEmployees = Object.values(shiftBuckets).flat()
+  // Ordens de ciclos por turno escolhidas matematicamente para não coincidir folgas do mesmo turno no mesmo dia!
+  const BUCKET_CYCLE_ORDERS = {
+    M: [0, 2, 1, 5, 3, 4], // Manhã: c0, c2, c1...
+    T: [4, 3, 5, 0, 2, 1], // Tarde: c4, c3, c5... (nunca deixa 2 da Tarde de folga no mesmo dia!)
+    P: [1, 5, 0, 3, 2, 4],
+    I: [2, 4, 3, 1, 5, 0]
+  }
+
   const outAssignments = {}
+  const orderedEmployees = []
 
   // Número de semana absoluto a partir de uma segunda-feira âncora (2026-01-05) para continuidade entre meses
   const anchorMonMs = parseISODateUTC('2026-01-05').getTime()
   const msPerWeek = 7 * 24 * 60 * 60 * 1000
 
-  orderedEmployees.forEach((empName, globalIdx) => {
-    const defaultShift = assignedDefaultShiftByEmp[empName] || 'M'
-    const shiftDef = effectiveShifts[defaultShift]
+  Object.keys(shiftBuckets).forEach((shiftCode, bucketIdx) => {
+    const members = shiftBuckets[shiftCode]
+    const shiftDef = effectiveShifts[shiftCode]
+    const cycleOrder = BUCKET_CYCLE_ORDERS[shiftCode] || [0, 1, 2, 3, 4, 5]
+    // Inverte a fase da Tarde em relação à Manhã para equilibrar os domingos (sempre tem Manhã + Tarde trabalhando!)
+    const bucketPhaseOffset = shiftCode === 'T' ? 1 : (bucketIdx % 2)
 
-    // Escolhe o ciclo 5x2 distribuindo as folgas ao longo dos dias da semana
-    const cycle = SAFE_14DAY_5X2_CYCLES[globalIdx % SAFE_14DAY_5X2_CYCLES.length]
+    members.forEach((empName, idxInBucket) => {
+      orderedEmployees.push(empName)
+      const cycleIdx = cycleOrder[idxInBucket % cycleOrder.length]
+      const cycle = SAFE_14DAY_5X2_CYCLES[cycleIdx]
 
-    // Define fase (qual domingo folga) alternando pares/ímpares e respeitando último domingo do mês anterior se houver
-    let phaseParity = globalIdx % 2
-    const firstWeek = weeks[0]
-    if (firstWeek) {
-      const prevSundayISO = addDaysISO(firstWeek.mondayISO, -1)
-      const prevCell = prevMonthAssignments?.[empName]?.[prevSundayISO]
-      const firstAbsWeek = Math.round((parseISODateUTC(firstWeek.mondayISO).getTime() - anchorMonMs) / msPerWeek)
-      if (prevCell?.code) {
-        const prevWasWork = Boolean(effectiveShifts[prevCell.code]?.isWork)
-        // Se trabalhou no domingo anterior, prioriza folgar no primeiro domingo desta semana!
-        phaseParity = prevWasWork ? ((firstAbsWeek % 2 + 2) % 2) : (((firstAbsWeek + 1) % 2 + 2) % 2)
+      let phaseParity = (idxInBucket + bucketPhaseOffset) % 2
+      const firstWeek = weeks[0]
+      if (firstWeek) {
+        const prevSundayISO = addDaysISO(firstWeek.mondayISO, -1)
+        const prevCell = prevMonthAssignments?.[empName]?.[prevSundayISO]
+        const firstAbsWeek = Math.round((parseISODateUTC(firstWeek.mondayISO).getTime() - anchorMonMs) / msPerWeek)
+        if (prevCell?.code) {
+          const prevWasWork = Boolean(effectiveShifts[prevCell.code]?.isWork)
+          phaseParity = prevWasWork ? ((firstAbsWeek % 2 + 2) % 2) : (((firstAbsWeek + 1) % 2 + 2) % 2)
+        }
       }
-    }
 
-    outAssignments[empName] = {}
+      outAssignments[empName] = {}
 
-    weeks.forEach((wk) => {
-      const absWeek = Math.round((parseISODateUTC(wk.mondayISO).getTime() - anchorMonMs) / msPerWeek)
-      const isSundayOffWeek = (((absWeek % 2) + 2) % 2) === phaseParity
-      const offIndices = isSundayOffWeek ? cycle.weekSunOff : cycle.weekSunWork
+      weeks.forEach((wk) => {
+        const absWeek = Math.round((parseISODateUTC(wk.mondayISO).getTime() - anchorMonMs) / msPerWeek)
+        const isSundayOffWeek = (((absWeek % 2) + 2) % 2) === phaseParity
+        const offIndices = isSundayOffWeek ? cycle.weekSunOff : cycle.weekSunWork
 
-      wk.days.forEach((dayObj, dayIdxInWeek) => {
-        if (!dayObj.inCurrentMonth) return
-        const prevExisting = existingAssignments?.[empName]?.[dayObj.dateISO]
-        if (preserveExcused && prevExisting && (prevExisting.code === 'FE' || prevExisting.code === 'AT')) {
-          outAssignments[empName][dayObj.dateISO] = { ...prevExisting }
-          return
-        }
-
-        if (offIndices.includes(dayIdxInWeek)) {
-          const isSun = dayIdxInWeek === 6
-          outAssignments[empName][dayObj.dateISO] = {
-            code: isSun ? 'FD' : 'F',
-            start: '',
-            end: '',
-            breakMin: 0
+        wk.days.forEach((dayObj, dayIdxInWeek) => {
+          if (!dayObj.inCurrentMonth) return
+          const prevExisting = existingAssignments?.[empName]?.[dayObj.dateISO]
+          if (preserveExcused && prevExisting && (prevExisting.code === 'FE' || prevExisting.code === 'AT')) {
+            outAssignments[empName][dayObj.dateISO] = { ...prevExisting }
+            return
           }
-        } else {
-          outAssignments[empName][dayObj.dateISO] = {
-            code: defaultShift,
-            start: shiftDef.start,
-            end: shiftDef.end,
-            breakMin: shiftDef.breakMin
+
+          if (offIndices.includes(dayIdxInWeek)) {
+            const isSun = dayIdxInWeek === 6
+            outAssignments[empName][dayObj.dateISO] = {
+              code: isSun ? 'FD' : 'F',
+              start: '',
+              end: '',
+              breakMin: 0
+            }
+          } else {
+            outAssignments[empName][dayObj.dateISO] = {
+              code: shiftCode,
+              start: shiftDef.start,
+              end: shiftDef.end,
+              breakMin: shiftDef.breakMin
+            }
           }
-        }
+        })
       })
     })
   })

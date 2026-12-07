@@ -41,12 +41,12 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   const [showFullMonth, setShowFullMonth] = useState(false)
   const [pickerCell, setPickerCell] = useState(null) // { empName, dayObj, currentCode }
   const [showHoursModal, setShowHoursModal] = useState(false)
+  const [showRosterModal, setShowRosterModal] = useState(false)
   const [toastMsg, setToastMsg] = useState('')
   const autoFilledMonthsRef = useRef(new Set())
 
-  // Lista única e sem duplicações (ignora diferenças de acento como "Claudia" vs "Cláudia"
-  // e evita duplicar primeiro nome da aba Equipe com nome completo do Contracheque)
-  const rosterNames = useMemo(() => {
+  // Todos os colaboradores ativos da loja (sem duplicação com/sem acento), indicando padeiros/Rafael
+  const allStoreCandidates = useMemo(() => {
     const inactiveNorms = new Set()
     ;(employees || []).forEach((e) => {
       if (e?.active === false && e?.name) {
@@ -59,48 +59,79 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       }
     })
 
-    const result = []
+    const roleByNorm = new Map()
+    ;(contrachequeEmployees || []).forEach((e) => {
+      if (!e?.name) return
+      const nk = normalizePersonKey(e.name)
+      const roleStr = String(e.role || e.cargo || e.funcao || '').trim()
+      if (nk && roleStr) {
+        roleByNorm.set(nk, roleStr)
+        roleByNorm.set(nk.split(' ')[0], roleStr)
+      }
+    })
+
+    const list = []
     const seenFull = new Set()
     const seenSingleFirst = new Set()
     const seenAnyFirst = new Map()
 
-    const tryAddName = (rawName, isFromPayroll = false) => {
+    const tryCollect = (rawName, rawRole = '', isFromPayroll = false) => {
       const clean = String(rawName || '').trim().replace(/\s+/g, ' ')
       if (!clean || isForbiddenCrossStoreEmployee?.(clean)) return
       const norm = normalizePersonKey(clean)
-      if (!norm) return
-      if (inactiveNorms.has(norm)) return
+      if (!norm || inactiveNorms.has(norm)) return
       const words = norm.split(' ')
       const firstWord = words[0]
       if (inactiveNorms.has(`FIRST:${firstWord}`)) return
-
-      // Evita duplicar mesmo nome com/sem acento ("Claudia" === "Cláudia")
-      if (seenFull.has(norm)) return
-      // Se já existe "Claudia" (nome curto na Equipe) e no Contracheque está "Cláudia Silva", não duplica
-      if (seenSingleFirst.has(firstWord)) return
-      // Se veio do Contracheque como "Cláudia" (1 palavra) e já havia "Cláudia Silva", não duplica
+      if (seenFull.has(norm) || seenSingleFirst.has(firstWord)) return
       if (words.length === 1 && seenAnyFirst.has(firstWord)) return
-      // Ignora usuário genérico "bogados" caso existam nomes reais cadastrados
       if (isFromPayroll && norm === 'BOGADOS') return
 
       seenFull.add(norm)
       if (words.length === 1) seenSingleFirst.add(firstWord)
       seenAnyFirst.set(firstWord, clean)
-      result.push(clean)
+
+      const detectedRole = rawRole || roleByNorm.get(norm) || roleByNorm.get(firstWord) || ''
+      const isBakerDefault =
+        /padeir|confeiteir/i.test(detectedRole) || firstWord === 'RAFAEL'
+
+      list.push({
+        name: clean,
+        norm,
+        firstWord,
+        role: detectedRole || (firstWord === 'RAFAEL' ? 'Padeiro' : 'Atendimento'),
+        excludedByDefault: isBakerDefault
+      })
     }
 
-    ;(activeEmployees || []).forEach((e) => tryAddName(e?.name, false))
+    ;(activeEmployees || []).forEach((e) => tryCollect(e?.name, e?.role || e?.cargo || '', false))
     ;(contrachequeEmployees || []).forEach((e) => {
       if (e?.active === false) return
-      tryAddName(e?.name, true)
+      tryCollect(e?.name, e?.role || e?.cargo || '', true)
     })
 
-    // Se houver colaboradores reais além do login genérico "bogados", remove o genérico
-    if (result.length > 1) {
-      return result.filter((n) => normalizePersonKey(n) !== 'BOGADOS')
-    }
-    return result
+    const filtered = list.length > 1 ? list.filter((item) => item.norm !== 'BOGADOS') : list
+    return filtered
   }, [employees, activeEmployees, contrachequeEmployees, isForbiddenCrossStoreEmployee])
+
+  // Lista final das meninas que entram na Escala 5x2 (exclui Rafael / Padeiro por padrão)
+  const rosterNames = useMemo(() => {
+    const forceExcluded = new Set((scheduleConfig?.excludedRosterNorms || []).map(normalizePersonKey))
+    const forceIncluded = new Set((scheduleConfig?.includedRosterNorms || []).map(normalizePersonKey))
+
+    return allStoreCandidates
+      .filter((c) => {
+        if (forceExcluded.has(c.norm)) return false
+        if (forceIncluded.has(c.norm)) return true
+        return !c.excludedByDefault
+      })
+      .map((c) => c.name)
+  }, [allStoreCandidates, scheduleConfig?.excludedRosterNorms, scheduleConfig?.includedRosterNorms])
+
+  const rosterSignature = useMemo(
+    () => 'v2_' + rosterNames.map(normalizePersonKey).join('|'),
+    [rosterNames]
+  )
 
   const weeklyHoursCap = Number(scheduleConfig?.weeklyHoursCap) || 42
   const employeeMeta = scheduleConfig?.employeeMeta || {}
@@ -133,9 +164,9 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     setSelectedWeekIdx(idxToday >= 0 ? idxToday : 0)
   }, [selectedMonth, weeks.length, todayISO])
 
-  // AUTO-PREENCHIMENTO AUTOMÁTICO:
-  // Assim que o gerente abre a tela, preenche sozinho o mês atual (e também o mês vizinho
-  // caso a semana atual pegue o fim do mês anterior, ex.: Seg 30/11 a Dom 06/12) sem nenhum quadro vazio!
+  // AUTO-PREENCHIMENTO E REORGANIZAÇÃO AUTOMÁTICA:
+  // Preenche sozinho ao abrir ou reorganiza automaticamente quando a lista da equipe muda
+  // (ex.: removendo o padeiro Rafael e redistribuindo perfeitamente as folgas só entre as meninas!)
   useEffect(() => {
     if (!canEdit || storeLoading || rosterNames.length === 0) return
 
@@ -152,15 +183,17 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     monthsToEnsure.forEach((mk) => {
       const targetDoc = scheduleByMonthMap[mk] || { assignments: {} }
       const existingAssign = targetDoc.assignments || {}
+      const signatureMatches = targetDoc.rosterSignature === rosterSignature
       const missingEmployees = rosterNames.filter(
         (emp) => !existingAssign[emp] || Object.keys(existingAssign[emp]).length === 0
       )
-      if (missingEmployees.length === 0) {
+
+      if (signatureMatches && missingEmployees.length === 0) {
         rollingPrevAssign = existingAssign
         return
       }
 
-      const autoKey = `${mk}_${rosterNames.join('|')}`
+      const autoKey = `${mk}_${rosterSignature}`
       if (autoFilledMonthsRef.current.has(autoKey)) return
       autoFilledMonthsRef.current.add(autoKey)
 
@@ -175,14 +208,11 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         preserveExcused: true
       })
 
-      const merged = JSON.parse(JSON.stringify(existingAssign))
-      missingEmployees.forEach((emp) => {
-        merged[emp] = fullGenerated[emp]
-      })
-      rollingPrevAssign = merged
+      rollingPrevAssign = fullGenerated
 
       saveWorkScheduleMonth(mk, {
-        assignments: merged,
+        assignments: fullGenerated,
+        rosterSignature,
         published: true
       }).catch((err) => console.error('Erro no autopreenchimento da escala:', err))
     })
@@ -192,6 +222,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     selectedMonth,
     activeWeek,
     rosterNames,
+    rosterSignature,
     scheduleByMonthMap,
     prevMonthDoc.assignments,
     employeeMeta,
@@ -276,16 +307,17 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
             shiftsMap,
             weeklyHoursCap
           })
-          await saveWorkScheduleMonth(nmk, { assignments: nGen, published: true })
+          await saveWorkScheduleMonth(nmk, { assignments: nGen, rosterSignature, published: true })
         }
       }
     }
 
     await saveWorkScheduleMonth(selectedMonth, {
       assignments: generated,
+      rosterSignature,
       published: true
     })
-    notify('✅ Escala preenchida automaticamente com sucesso!')
+    notify('✅ Escala reorganizada automaticamente com sucesso!')
   }
 
   // Trocar o turno fixo do funcionário (Manhã / Tarde / Padaria) em 1 clique direto na linha dele!
@@ -322,6 +354,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       })
       await saveWorkScheduleMonth(selectedMonth, {
         assignments: nextAssignments,
+        rosterSignature,
         published: true
       })
     }
@@ -349,6 +382,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
 
     await saveWorkScheduleMonth(targetMonth, {
       assignments: nextAssignments,
+      rosterSignature: existingDoc.rosterSignature || rosterSignature,
       published: true
     })
     setPickerCell(null)
@@ -518,13 +552,22 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
             </button>
 
             {canEdit && (
-              <button
-                onClick={() => setShowHoursModal(true)}
-                className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm cursor-pointer transition"
-                title="Ajustar horários de entrada e saída"
-              >
-                ⏰ Horários
-              </button>
+              <>
+                <button
+                  onClick={() => setShowRosterModal(true)}
+                  className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm cursor-pointer transition"
+                  title="Escolher quem participa desta escala"
+                >
+                  👥 Quem entra ({rosterNames.length})
+                </button>
+                <button
+                  onClick={() => setShowHoursModal(true)}
+                  className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm cursor-pointer transition"
+                  title="Ajustar horários de entrada e saída"
+                >
+                  ⏰ Horários
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -793,19 +836,29 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                     {activeWeek.days.map((d) => {
                       let working = 0
                       let off = 0
+                      let mCount = 0
+                      let tCount = 0
                       rosterNames.forEach((emp) => {
                         const c = getCellForDate(emp, d.dateISO)
                         if (!c?.code) return
-                        if (shiftsMap[c.code]?.isWork) working++
-                        else off++
+                        if (shiftsMap[c.code]?.isWork) {
+                          working++
+                          if (c.code === 'M') mCount++
+                          if (c.code === 'T') tCount++
+                        } else {
+                          off++
+                        }
                       })
                       return (
                         <td key={d.dateISO} className="px-2 py-3 text-center border-r border-slate-800">
                           <div className="text-xs font-black text-emerald-300">
                             {working} na loja
                           </div>
-                          <div className="text-[11px] text-slate-400">
-                            {off} de folga
+                          <div className="text-[10px] font-bold text-slate-300 mt-0.5">
+                            🌅 {mCount} Manhã • 🌙 {tCount} Tarde
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            ({off} de folga)
                           </div>
                         </td>
                       )
@@ -963,6 +1016,85 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                   🏥 Atestado
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL SIMPLES PARA ESCOLHER QUEM ENTRA NA ESCALA 5x2 */}
+      {showRosterModal && canEdit && (
+        <div
+          onClick={() => setShowRosterModal(false)}
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-black text-slate-900">👥 Quem participa da Escala 5x2</h3>
+                <p className="text-xs text-slate-500">
+                  Marque apenas quem entra nesta escala (padeiros ficam de fora por padrão).
+                </p>
+              </div>
+              <button
+                onClick={() => setShowRosterModal(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 font-bold text-slate-600 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden max-h-80 overflow-y-auto">
+              {allStoreCandidates.map((cand) => {
+                const isChecked = rosterNames.includes(cand.name)
+                return (
+                  <label
+                    key={cand.norm}
+                    className="flex items-center justify-between px-4 py-3 bg-white hover:bg-slate-50 cursor-pointer"
+                  >
+                    <div>
+                      <div className="font-black text-sm text-slate-900">{cand.name}</div>
+                      <div className="text-xs text-slate-500">
+                        {cand.excludedByDefault ? '🍞 Padeiro (fora desta escala)' : '🛍️ Equipe da Loja'}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={async (e) => {
+                        const checked = e.target.checked
+                        const prevEx = new Set((scheduleConfig?.excludedRosterNorms || []).map(normalizePersonKey))
+                        const prevIn = new Set((scheduleConfig?.includedRosterNorms || []).map(normalizePersonKey))
+                        if (checked) {
+                          prevEx.delete(cand.norm)
+                          if (cand.excludedByDefault) prevIn.add(cand.norm)
+                        } else {
+                          prevIn.delete(cand.norm)
+                          prevEx.add(cand.norm)
+                        }
+                        await saveScheduleConfig({
+                          ...scheduleConfig,
+                          excludedRosterNorms: Array.from(prevEx),
+                          includedRosterNorms: Array.from(prevIn)
+                        })
+                        notify(checked ? `➕ ${cand.name} incluído(a) e escala reorganizada!` : `➖ ${cand.name} retirado(a) e escala reorganizada!`)
+                      }}
+                      className="w-5 h-5 accent-emerald-600 cursor-pointer"
+                    />
+                  </label>
+                )
+              })}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                onClick={() => setShowRosterModal(false)}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-xs font-black cursor-pointer"
+              >
+                Concluir
+              </button>
             </div>
           </div>
         </div>

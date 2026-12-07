@@ -1212,6 +1212,7 @@ export function StoreProvider({ children }) {
       monthKey: docId,
       storeId,
       assignments: scheduleData?.assignments || {},
+      rosterSignature: scheduleData?.rosterSignature || '',
       notes: scheduleData?.notes || '',
       published: scheduleData?.published !== false,
       updatedBy: currentUser || 'GERENTE',
