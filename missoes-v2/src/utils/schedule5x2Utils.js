@@ -474,6 +474,109 @@ const FIVE_STAFF_MON4_6WEEK_MATRICES = {
 }
 
 /**
+ * Escala 5×2 exata para 5 funcionárias CLT (42h/sem) + 1 Folguista (Dono/Apoio sem 42h)
+ * no modo Domingo Reduzido (ex.: 05:40–15:00):
+ * - Seg a Sáb: SEMPRE exatamente 2 Manhã + 2 Tarde = 4 pessoas (nunca 3 e nunca 1 no turno);
+ * - Domingo: exatamente 2 pessoas (1 funcionária + Folguista) das 05:40 às 15:00;
+ * - Folguista (Dono) atua apenas 1 dia na semana (Domingo) — folga Seg a Sáb;
+ * - Cada funcionária CLT fecha ~42h/sem, folga 4 de cada 5 domingos e nunca faz T->M.
+ * Slots: [0,1]=Manhã | [2,3]=Tarde | [4]=Curinga | [5]=Folguista (Dono)
+ */
+const FIVE_CLT_PLUS_OWNER_SUN15_MATRIX = [
+  [
+    ['F','F','M','M','M','M','DM'],
+    ['M','M','F','M','M','M','FD'],
+    ['T','T','T','F','T','T','FD'],
+    ['T','T','T','T','F','T','FD'],
+    ['M','M','M','T','T','F','FD'],
+    ['F','F','F','F','F','F','DM']
+  ],
+  [
+    ['F','M','M','M','M','M','FD'],
+    ['M','F','F','M','M','M','DM'],
+    ['T','T','T','F','T','T','FD'],
+    ['T','T','T','T','F','T','FD'],
+    ['M','M','M','T','T','F','FD'],
+    ['F','F','F','F','F','F','DM']
+  ],
+  [
+    ['F','M','M','M','M','M','FD'],
+    ['M','F','M','M','M','M','FD'],
+    ['T','T','F','T','T','F','DM'],
+    ['T','T','T','F','T','T','FD'],
+    ['M','M','T','T','F','T','FD'],
+    ['F','F','F','F','F','F','DM']
+  ],
+  [
+    ['F','M','M','M','M','M','FD'],
+    ['M','F','M','M','M','M','FD'],
+    ['T','T','F','T','T','T','FD'],
+    ['T','T','T','F','T','F','DM'],
+    ['M','M','T','T','F','T','FD'],
+    ['F','F','F','F','F','F','DM']
+  ],
+  [
+    ['F','M','M','M','M','M','FD'],
+    ['M','F','M','M','M','M','FD'],
+    ['T','T','F','T','T','T','FD'],
+    ['T','T','T','F','T','T','FD'],
+    ['M','M','T','T','F','F','DM'],
+    ['F','F','F','F','F','F','DM']
+  ]
+]
+
+/**
+ * Escala 5×2 exata para 5 funcionárias CLT (42h/sem) + 1 Folguista (Dono/Apoio sem 42h)
+ * no modo Domingo Normal (05:40 até 21:00 / 21:30 / 22:00 todos os 7 dias):
+ * - TODOS OS 7 DIAS (Seg a Dom): SEMPRE exatamente 2 Manhã + 2 Tarde = 4 pessoas (nunca 3 num turno);
+ * - Todas as 5 funcionárias CLT fazem 5 dias × 2 folgas = 42h00 cravadas por semana, máx. 6 dias seguidos, zero T->M;
+ * - Folguista (Dono) cobre apenas os 3 buracos necessários por semana (Seg, Ter e Dom), ficando livre Qua a Sáb!
+ * Slots: [0,1]=Manhã | [2,3]=Tarde | [4]=Curinga | [5]=Folguista (Dono)
+ */
+const FIVE_CLT_PLUS_OWNER_NORMAL7_MATRIX = [
+  [
+    ['F','M','M','M','M','M','FD'],
+    ['M','F','M','F','M','M','M'],
+    ['F','T','T','T','F','T','T'],
+    ['T','F','T','T','T','T','FD'],
+    ['M','M','F','M','T','F','M'],
+    ['T','T','F','F','F','F','T']
+  ],
+  [
+    ['F','M','M','F','M','M','M'],
+    ['M','F','M','M','M','M','FD'],
+    ['F','T','T','T','F','T','T'],
+    ['T','F','T','T','T','F','T'],
+    ['M','M','F','M','T','T','FD'],
+    ['T','T','F','F','F','F','M']
+  ],
+  [
+    ['F','M','M','M','M','M','FD'],
+    ['F','M','M','F','M','M','M'],
+    ['T','F','T','T','T','T','FD'],
+    ['T','F','T','T','F','T','T'],
+    ['M','T','F','M','T','F','M'],
+    ['M','T','F','F','F','F','T']
+  ],
+  [
+    ['F','M','M','F','M','M','M'],
+    ['M','F','M','M','M','M','FD'],
+    ['F','T','T','T','F','T','T'],
+    ['T','F','T','T','T','T','FD'],
+    ['M','M','F','M','T','F','M'],
+    ['T','T','F','F','F','F','T']
+  ],
+  [
+    ['F','M','M','F','M','M','M'],
+    ['M','F','M','M','F','M','M'],
+    ['F','T','T','T','T','T','FD'],
+    ['T','F','T','T','T','F','T'],
+    ['M','M','F','M','M','T','FD'],
+    ['T','T','F','F','F','F','T']
+  ]
+]
+
+/**
  * Ciclo quinzenal perfeito para 6 colaboradoras (3 Manhã + 3 Tarde):
  * - Seg a Sáb: SEMPRE no mínimo 2 Manhã + 2 Tarde (Sexta/Sábado chegam a 5 ou 6 pessoas);
  * - Domingo reduzido (ex.: 05:40 às 15:00): 2 na abertura (DM) + 1 cobertura de almoço (DMC 09:00–15:00),
@@ -516,6 +619,7 @@ export function generateSmart5x2Month({
   sundayCloseTime = '15:00',
   storeCloseTime = '21:00',
   quietWeekday = 2, // 1=Terça, 2=Quarta, 3=Quinta (apenas para equipe de 5)
+  ownerCoverNames = [], // Nomes que atuam como Folguista/Dono sem meta de 42h/5x2
   prevMonthAssignments = {},
   existingAssignments = {},
   preserveExcused = true
@@ -527,7 +631,73 @@ export function generateSmart5x2Month({
   const anchorMonMs = parseISODateUTC('2026-01-05').getTime()
   const msPerWeek = 7 * 24 * 60 * 60 * 1000
 
-  // MODO ESPECIAL ZERO HORÁRIO SOZINHA PARA 6 COLABORADORAS (3 Manhã + 3 Tarde / Folguista)
+  // MODO 5 CLT (42h/sem) + 1 FOLGUISTA (DONO/APOIO): exatamente 2 Manhã + 2 Tarde (nunca 3 em nenhum turno!)
+  const ownerSet = new Set(ownerCoverNames.map((n) => String(n || '').trim().toLowerCase()))
+  const ownerCandidate = employeesList.find(
+    (n) => ownerSet.has(String(n).trim().toLowerCase()) || employeeMeta[n]?.isOwnerCover || /folguist/i.test(n)
+  )
+
+  if (employeesList.length === 6 && ownerCandidate) {
+    const cltPool = employeesList.filter((n) => n !== ownerCandidate)
+    const takeClt = (predicate) => {
+      const i = cltPool.findIndex(predicate)
+      if (i >= 0) return cltPool.splice(i, 1)[0]
+      return cltPool.shift()
+    }
+    const m0 = takeClt((n) => employeeMeta[n]?.defaultShift === 'M') || cltPool.shift()
+    const m1 = takeClt((n) => employeeMeta[n]?.defaultShift === 'M') || cltPool.shift()
+    const t0 = takeClt((n) => employeeMeta[n]?.defaultShift === 'T') || cltPool.shift()
+    const t1 = takeClt((n) => employeeMeta[n]?.defaultShift === 'T') || cltPool.shift()
+    const flexSlot = cltPool[0] // Curinga (5ª funcionária CLT)
+    const finalSlots6 = [m0, m1, t0, t1, flexSlot, ownerCandidate]
+
+    const out6 = {}
+    finalSlots6.forEach((empName) => { out6[empName] = {} })
+
+    const matrix5w = sundayMode === 'until_15'
+      ? FIVE_CLT_PLUS_OWNER_SUN15_MATRIX
+      : FIVE_CLT_PLUS_OWNER_NORMAL7_MATRIX
+
+    weeks.forEach((wk) => {
+      const absWeek = Math.round((parseISODateUTC(wk.mondayISO).getTime() - anchorMonMs) / msPerWeek)
+      const cycleWeekIdx = ((absWeek % 5) + 5) % 5
+      const weekPattern = matrix5w[cycleWeekIdx]
+
+      finalSlots6.forEach((empName, slotIdx) => {
+        const rowCodes = weekPattern[slotIdx]
+        wk.days.forEach((dayObj, dayIdx) => {
+          if (!dayObj.inCurrentMonth) return
+          const prevExisting = existingAssignments?.[empName]?.[dayObj.dateISO]
+          if (preserveExcused && prevExisting && (prevExisting.code === 'FE' || prevExisting.code === 'AT')) {
+            out6[empName][dayObj.dateISO] = { ...prevExisting }
+            return
+          }
+
+          const code = rowCodes[dayIdx]
+          const def = effectiveShifts[code]
+          if (!def || !def.isWork) {
+            out6[empName][dayObj.dateISO] = {
+              code: dayIdx === 6 ? 'FD' : 'F',
+              start: '',
+              end: '',
+              breakMin: 0
+            }
+          } else {
+            out6[empName][dayObj.dateISO] = {
+              code,
+              start: def.start,
+              end: def.end,
+              breakMin: def.breakMin
+            }
+          }
+        })
+      })
+    })
+
+    return out6
+  }
+
+  // MODO ESPECIAL ZERO HORÁRIO SOZINHA PARA 6 COLABORADORAS CLT (3 Manhã + 3 Tarde)
   if (employeesList.length === 6) {
     const pool = [...employeesList]
     const takePreferred = (predicate) => {
@@ -844,12 +1014,14 @@ export function auditScheduleCompliance({
   nextMonthAssignments = {},
   shiftsMap = null,
   weeklyHoursCap = 42,
-  minDailyStaff = 2
+  minDailyStaff = 2,
+  ownerCoverNames = []
 }) {
   const effectiveShifts = shiftsMap || getDefaultShiftsForRegime(weeklyHoursCap)
   const monthDays = getMonthDays(monthKeyStr)
   const weeks = getWeeksTouchingMonth(monthKeyStr)
   const capMinutes = (Number(weeklyHoursCap) || 42) * 60
+  const ownerSet = new Set(ownerCoverNames.map((n) => String(n || '').trim().toLowerCase()))
 
   const getCellAcrossMonths = (empName, dateISO) => {
     if (dateISO.startsWith(monthKeyStr)) return assignments?.[empName]?.[dateISO] || null
@@ -862,6 +1034,9 @@ export function auditScheduleCompliance({
 
   employeesList.forEach((empName) => {
     const meta = employeeMeta[empName] || {}
+    const isOwnerCover = Boolean(
+      ownerSet.has(String(empName).trim().toLowerCase()) || meta.isOwnerCover || /folguist/i.test(empName)
+    )
     const gender = meta.gender || inferDefaultGender(empName)
     const maxConsecutiveSundaysWorked = gender === 'F' ? 1 : 2 // F: 1 trab -> próx folga (quinzenal); M: até 2 trab -> 3º folga
 
@@ -913,7 +1088,7 @@ export function auditScheduleCompliance({
         if (currentStreak === 0) streakStartISO = d.dateISO
         currentStreak++
         if (currentStreak > maxStreak) maxStreak = currentStreak
-        if (currentStreak === 7) {
+        if (currentStreak === 7 && !isOwnerCover) {
           const msg = `${empName}: mais de 6 dias seguidos trabalhados (a partir de ${formatShortDayBR(streakStartISO)}). Proibido pelo Art. 67 CLT / OJ 410 TST.`
           empIssues.push({ type: 'streak', severity: 'error', dateISO: d.dateISO, message: msg })
           alerts.push({ empName, type: 'streak', severity: 'error', dateISO: d.dateISO, message: msg })
@@ -956,56 +1131,60 @@ export function auditScheduleCompliance({
         netMinutes: wkMinutes
       })
 
-      // Avalia semanas com os 7 dias preenchidos (ou onde já trabalhou >5 dias dentro da mesma semana)
-      if (wkInMonthAssigned > 0 && wkWork > 5) {
-        const msg = `${empName}: trabalhou ${wkWork} dias na ${wk.shortLabel} (escala 5x2 permite no máx. 5 dias trabalhados e exige 2 folgas na semana).`
-        empIssues.push({ type: '5x2_days', severity: 'error', weekIndex: wk.weekIndex, message: msg })
-        alerts.push({ empName, type: '5x2_days', severity: 'error', message: msg })
-      } else if (wkAssigned === 7 && wkInMonthAssigned > 0 && wkRest < 2) {
-        const msg = `${empName}: apenas ${wkRest} folga(s) na semana ${wk.shortLabel} — escala 5x2 exige 2 folgas semanais.`
-        empIssues.push({ type: '5x2_rest', severity: 'error', weekIndex: wk.weekIndex, message: msg })
-        alerts.push({ empName, type: '5x2_rest', severity: 'error', message: msg })
-      }
+      // Folguista sem CLT (Dono/Apoio) não entra nas travas trabalhistas de 5x2 / 42h / domingo CLT
+      if (!isOwnerCover) {
+        if (wkInMonthAssigned > 0 && wkWork > 5) {
+          const msg = `${empName}: trabalhou ${wkWork} dias na ${wk.shortLabel} (escala 5x2 permite no máx. 5 dias trabalhados e exige 2 folgas na semana).`
+          empIssues.push({ type: '5x2_days', severity: 'error', weekIndex: wk.weekIndex, message: msg })
+          alerts.push({ empName, type: '5x2_days', severity: 'error', message: msg })
+        } else if (wkAssigned === 7 && wkInMonthAssigned > 0 && wkRest < 2) {
+          const msg = `${empName}: apenas ${wkRest} folga(s) na semana ${wk.shortLabel} — escala 5x2 exige 2 folgas semanais.`
+          empIssues.push({ type: '5x2_rest', severity: 'error', weekIndex: wk.weekIndex, message: msg })
+          alerts.push({ empName, type: '5x2_rest', severity: 'error', message: msg })
+        }
 
-      // Limite de horas semanais (tolerância de 5 min por arredondamento)
-      if (wkInMonthAssigned > 0 && wkMinutes > capMinutes + 5) {
-        const msg = `${empName}: ${formatMinutesDuration(wkMinutes)} na semana ${wk.shortLabel} excede o teto legal de ${weeklyHoursCap}h semanais.`
-        empIssues.push({ type: 'weekly_hours', severity: 'warning', weekIndex: wk.weekIndex, message: msg })
-        alerts.push({ empName, type: 'weekly_hours', severity: 'warning', message: msg })
+        // Limite de horas semanais (tolerância de 5 min por arredondamento)
+        if (wkInMonthAssigned > 0 && wkMinutes > capMinutes + 5) {
+          const msg = `${empName}: ${formatMinutesDuration(wkMinutes)} na semana ${wk.shortLabel} excede o teto legal de ${weeklyHoursCap}h semanais.`
+          empIssues.push({ type: 'weekly_hours', severity: 'warning', weekIndex: wk.weekIndex, message: msg })
+          alerts.push({ empName, type: 'weekly_hours', severity: 'warning', message: msg })
+        }
       }
     })
 
     // 3. Checagem de Revezamento de Domingos (Art. 386 CLT Mulheres = quinzenal / Homens = máx 2 seguidos)
-    const sundaysToCheck = []
-    if (weeks[0]) {
-      const prevSun = addDaysISO(weeks[0].mondayISO, -1)
-      const prevSunCell = getCellAcrossMonths(empName, prevSun)
-      if (prevSunCell?.code) {
-        sundaysToCheck.push({ dateISO: prevSun, cell: prevSunCell, inMonth: false })
-      }
-    }
-    monthDays.filter(d => d.isSunday).forEach(d => {
-      const c = assignments?.[empName]?.[d.dateISO]
-      if (c?.code) sundaysToCheck.push({ dateISO: d.dateISO, cell: c, inMonth: true })
-    })
-
-    let consecSunWorked = 0
-    sundaysToCheck.forEach((sunObj) => {
-      const isWorked = Boolean(effectiveShifts[sunObj.cell.code]?.isWork)
-      if (isWorked) {
-        consecSunWorked++
-        if (sunObj.inMonth && consecSunWorked > maxConsecutiveSundaysWorked) {
-          const lawRef = gender === 'F'
-            ? 'Art. 386 CLT (mulheres têm direito a pelo menos 1 domingo de folga a cada 2 semanas)'
-            : 'Lei 10.101/2000 (máximo de 2 domingos seguidos trabalhados)'
-          const msg = `${empName}: ${consecSunWorked} domingos seguidos trabalhando em ${formatShortDayBR(sunObj.dateISO)} — viola ${lawRef}.`
-          empIssues.push({ type: 'sunday_rotation', severity: 'error', dateISO: sunObj.dateISO, message: msg })
-          alerts.push({ empName, type: 'sunday_rotation', severity: 'error', dateISO: sunObj.dateISO, message: msg })
+    if (!isOwnerCover) {
+      const sundaysToCheck = []
+      if (weeks[0]) {
+        const prevSun = addDaysISO(weeks[0].mondayISO, -1)
+        const prevSunCell = getCellAcrossMonths(empName, prevSun)
+        if (prevSunCell?.code) {
+          sundaysToCheck.push({ dateISO: prevSun, cell: prevSunCell, inMonth: false })
         }
-      } else {
-        consecSunWorked = 0
       }
-    })
+      monthDays.filter(d => d.isSunday).forEach(d => {
+        const c = assignments?.[empName]?.[d.dateISO]
+        if (c?.code) sundaysToCheck.push({ dateISO: d.dateISO, cell: c, inMonth: true })
+      })
+
+      let consecSunWorked = 0
+      sundaysToCheck.forEach((sunObj) => {
+        const isWorked = Boolean(effectiveShifts[sunObj.cell.code]?.isWork)
+        if (isWorked) {
+          consecSunWorked++
+          if (sunObj.inMonth && consecSunWorked > maxConsecutiveSundaysWorked) {
+            const lawRef = gender === 'F'
+              ? 'Art. 386 CLT (mulheres têm direito a pelo menos 1 domingo de folga a cada 2 semanas)'
+              : 'Lei 10.101/2000 (máximo de 2 domingos seguidos trabalhados)'
+            const msg = `${empName}: ${consecSunWorked} domingos seguidos trabalhando em ${formatShortDayBR(sunObj.dateISO)} — viola ${lawRef}.`
+            empIssues.push({ type: 'sunday_rotation', severity: 'error', dateISO: sunObj.dateISO, message: msg })
+            alerts.push({ empName, type: 'sunday_rotation', severity: 'error', dateISO: sunObj.dateISO, message: msg })
+          }
+        } else {
+          consecSunWorked = 0
+        }
+      })
+    }
 
     // 4. Checagem de Intervalo Interjornada >= 11h entre dois dias consecutivos (Art. 66 CLT)
     monthDays.forEach((d, idx) => {
@@ -1032,6 +1211,7 @@ export function auditScheduleCompliance({
 
     perEmployee[empName] = {
       empName,
+      isOwnerCover,
       gender,
       workDaysMonth,
       restDaysMonth,
