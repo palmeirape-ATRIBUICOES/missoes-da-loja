@@ -22,6 +22,7 @@ import {
   formatShortDayBR,
   addDaysISO
 } from '../../utils/schedule5x2Utils'
+import { renderScheduleImageBlob } from '../../utils/scheduleImageExport'
 
 export default function WorkSchedule({ onBack, readOnly = false }) {
   const { store, storeLabel, currentUser, isManager } = useAuth()
@@ -48,6 +49,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   const [showHoursModal, setShowHoursModal] = useState(false)
   const [showRosterModal, setShowRosterModal] = useState(false)
   const [renameModal, setRenameModal] = useState(null) // { currentName, draft }
+  const [imageExportModal, setImageExportModal] = useState(null) // { dataUrl, blob, fileName, copied }
   const [toastMsg, setToastMsg] = useState('')
   const autoFilledMonthsRef = useRef(new Set())
 
@@ -698,7 +700,91 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     notify('💾 Dia atualizado!')
   }
 
-  function handleShareWhatsApp() {
+  function downloadPngBlob(blob, fileName) {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = fileName
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 4000)
+  }
+
+  async function copyPngBlobToClipboard(blob) {
+    try {
+      if (navigator.clipboard?.write && typeof window.ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': blob })])
+        return true
+      }
+    } catch (err) {
+      console.warn('Clipboard PNG copy not supported:', err)
+    }
+    return false
+  }
+
+  async function handleExportScheduleImage({ directDownload = false } = {}) {
+    if (!activeWeek && !showFullMonth) return
+    try {
+      const blob = await renderScheduleImageBlob({
+        storeName: store?.name || store?.shortName || storeLabel || 'Loja',
+        monthLabel: formatMonthLabelPT(selectedMonth),
+        weekObj: activeWeek,
+        monthDays,
+        showFullMonth,
+        rosterNames,
+        assignmentsByDateFn: getCellForDate,
+        shiftsMap,
+        employeeMeta,
+        ownerCoverNames,
+        storeCloseTime,
+        sundayMode,
+        sundayCloseTime,
+        weeklyHoursCap
+      })
+
+      const slugStore = String(store?.shortName || storeLabel || 'loja')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+      const fileName = showFullMonth
+        ? `escala-5x2-${slugStore}-${selectedMonth}.png`
+        : `escala-5x2-${slugStore}-${selectedMonth}-sem${activeWeek?.weekIndex || 1}.png`
+
+      if (directDownload) {
+        downloadPngBlob(blob, fileName)
+        notify('🖼️ Imagem PNG da escala baixada!')
+        return
+      }
+
+      // No celular (Android/iPhone), tenta compartilhar o arquivo de imagem direto no WhatsApp nativo
+      try {
+        const imgFile = new File([blob], fileName, { type: 'image/png' })
+        const isTouchOrMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
+        if (isTouchOrMobile && navigator.canShare && navigator.canShare({ files: [imgFile] })) {
+          await navigator.share({
+            files: [imgFile],
+            title: `Escala 5x2 — ${store?.shortName || storeLabel}`,
+            text: `${activeWeek?.label || formatMonthLabelPT(selectedMonth)}`
+          })
+          notify('📲 Imagem enviada!')
+          return
+        }
+      } catch (shareErr) {
+        if (shareErr?.name === 'AbortError') return
+      }
+
+      const copied = await copyPngBlobToClipboard(blob)
+      const dataUrl = URL.createObjectURL(blob)
+      setImageExportModal((prev) => {
+        if (prev?.dataUrl) URL.revokeObjectURL(prev.dataUrl)
+        return { dataUrl, blob, fileName, copied }
+      })
+    } catch (err) {
+      console.error('Erro ao gerar imagem da escala:', err)
+      notify('❌ Não foi possível gerar a imagem agora.')
+    }
+  }
+
+  function handleCopyTextFallback() {
     if (!activeWeek) return
     const combinedWeekAssignments = {}
     rosterNames.forEach((emp) => {
@@ -716,7 +802,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       shiftsMap
     })
     navigator.clipboard?.writeText(text).catch(() => {})
-    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer')
+    notify('📋 Resumo em texto copiado!')
   }
 
   // Resumo pessoal quando aberto pelo Funcionário
@@ -859,10 +945,20 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
             )}
 
             <button
-              onClick={handleShareWhatsApp}
-              className="px-3.5 py-2.5 rounded-xl bg-green-50 text-green-800 hover:bg-green-100 border border-green-200 font-extrabold text-xs sm:text-sm cursor-pointer transition"
+              onClick={() => handleExportScheduleImage({ directDownload: false })}
+              className="px-3.5 py-2.5 rounded-xl bg-green-600 hover:bg-green-700 text-white font-extrabold text-xs sm:text-sm shadow-sm cursor-pointer transition flex items-center gap-1.5"
+              title="Gerar imagem da tabela para enviar no WhatsApp"
             >
-              📲 Enviar no WhatsApp
+              <span>📸</span>
+              <span>Enviar Imagem (WhatsApp)</span>
+            </button>
+
+            <button
+              onClick={() => handleExportScheduleImage({ directDownload: true })}
+              className="px-3 py-2.5 rounded-xl bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-200 font-extrabold text-xs sm:text-sm cursor-pointer transition"
+              title="Baixar imagem PNG da escala"
+            >
+              🖼️ Exportar Imagem
             </button>
 
             <button
@@ -1697,6 +1793,109 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
               >
                 Concluir
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE PREVIEW & ENVIO DE IMAGEM DA ESCALA NO WHATSAPP */}
+      {imageExportModal && (
+        <div
+          onClick={() => {
+            if (imageExportModal.dataUrl) URL.revokeObjectURL(imageExportModal.dataUrl)
+            setImageExportModal(null)
+          }}
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4 print:hidden overflow-y-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-4xl w-full p-5 sm:p-6 shadow-2xl space-y-4 my-6"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-black text-slate-900">📸 Imagem da Escala Pronta para Enviar</h3>
+                <p className="text-xs text-slate-500">
+                  Visual idêntico ao mural de impressão — cole direto no WhatsApp ou baixe o PNG abaixo.
+                </p>
+              </div>
+              <button
+                onClick={() => {
+                  if (imageExportModal.dataUrl) URL.revokeObjectURL(imageExportModal.dataUrl)
+                  setImageExportModal(null)
+                }}
+                className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 font-bold text-slate-600 cursor-pointer shrink-0"
+              >
+                ✕
+              </button>
+            </div>
+
+            {imageExportModal.copied && (
+              <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs sm:text-sm font-bold text-emerald-900 flex items-center gap-2">
+                <span>✅</span>
+                <span>
+                  Imagem copiada! Agora abra a conversa no WhatsApp e aperte <strong>Ctrl + V</strong> (ou clique em <strong>Baixar PNG</strong> abaixo).
+                </span>
+              </div>
+            )}
+
+            <div className="rounded-2xl border border-slate-200 bg-slate-100 p-2 max-h-[60vh] overflow-auto">
+              <img
+                src={imageExportModal.dataUrl}
+                alt="Prévia da Escala 5x2"
+                className="w-full h-auto rounded-xl shadow-sm bg-white"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                onClick={handleCopyTextFallback}
+                className="px-3 py-2 rounded-xl text-xs font-bold text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                📝 Copiar em Texto
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={async () => {
+                    const ok = await copyPngBlobToClipboard(imageExportModal.blob)
+                    setImageExportModal((prev) => (prev ? { ...prev, copied: ok } : prev))
+                    notify(ok ? '📋 Imagem copiada! Cole no WhatsApp com Ctrl+V.' : '⚠️ Use o botão Baixar Imagem (.png).')
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-black cursor-pointer"
+                >
+                  📋 Copiar Imagem
+                </button>
+
+                <button
+                  onClick={() => {
+                    downloadPngBlob(imageExportModal.blob, imageExportModal.fileName)
+                    notify('🖼️ PNG baixado com sucesso!')
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer shadow"
+                >
+                  ⬇️ Baixar Imagem (.png)
+                </button>
+
+                <button
+                  onClick={async () => {
+                    try {
+                      const imgFile = new File([imageExportModal.blob], imageExportModal.fileName, { type: 'image/png' })
+                      if (navigator.canShare && navigator.canShare({ files: [imgFile] })) {
+                        await navigator.share({
+                          files: [imgFile],
+                          title: `Escala 5x2 — ${store?.shortName || storeLabel}`
+                        })
+                        return
+                      }
+                    } catch {}
+                    await copyPngBlobToClipboard(imageExportModal.blob)
+                    window.open('https://web.whatsapp.com/', '_blank', 'noopener,noreferrer')
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-green-600 hover:bg-green-700 text-white text-xs font-black cursor-pointer shadow"
+                >
+                  📲 Abrir WhatsApp Web
+                </button>
+              </div>
             </div>
           </div>
         </div>
