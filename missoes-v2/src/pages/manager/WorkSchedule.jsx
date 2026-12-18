@@ -4,6 +4,7 @@ import { useStore } from '../../hooks/useStore'
 import { normalizePersonKey } from '../../utils/constants'
 import { localDateISO } from '../../utils/financeUtils'
 import {
+  STORE_CLOSE_OPTIONS,
   getDefaultShiftsForRegime,
   buildEffectiveShiftsMap,
   computeShiftNetMinutes,
@@ -46,10 +47,15 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   const [pickerCell, setPickerCell] = useState(null) // { empName, dayObj, currentCode }
   const [showHoursModal, setShowHoursModal] = useState(false)
   const [showRosterModal, setShowRosterModal] = useState(false)
+  const [renameModal, setRenameModal] = useState(null) // { currentName, draft }
   const [toastMsg, setToastMsg] = useState('')
   const autoFilledMonthsRef = useRef(new Set())
 
+  const substituteName = String(scheduleConfig?.substituteName || 'Folguista').trim() || 'Folguista'
+  const substituteNorm = normalizePersonKey(substituteName)
+
   // Todos os colaboradores ativos da loja (sem duplicação com/sem acento), indicando padeiros/Rafael
+  // e incluindo automaticamente +1 vaga "Folguista" (editável) para completar a escala de 6 pessoas
   const allStoreCandidates = useMemo(() => {
     const inactiveNorms = new Set()
     ;(employees || []).forEach((e) => {
@@ -104,7 +110,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         norm,
         firstWord,
         role: detectedRole || (firstWord === 'RAFAEL' ? 'Padeiro' : 'Atendimento'),
-        excludedByDefault: isBakerDefault
+        excludedByDefault: isBakerDefault,
+        isSubstituteSlot: false
       })
     }
 
@@ -115,10 +122,41 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     })
 
     const filtered = list.length > 1 ? list.filter((item) => item.norm !== 'BOGADOS') : list
-    return filtered
-  }, [employees, activeEmployees, contrachequeEmployees, isForbiddenCrossStoreEmployee])
+    const regularNonBakers = filtered.filter((c) => !c.excludedByDefault)
 
-  // Lista final das meninas que entram na Escala 5x2 (exclui Rafael / Padeiro por padrão)
+    // Inclui "+1 Folguista" automaticamente se a equipe regular tiver entre 4 e 5 pessoas (ou se o usuário ativou)
+    const subFirstWord = substituteNorm.split(' ')[0]
+    const subAlreadyExists = filtered.some(
+      (c) => c.norm === substituteNorm || (substituteNorm.split(' ').length === 1 && c.firstWord === subFirstWord)
+    )
+    const shouldIncludeSubByDefault =
+      scheduleConfig?.includeSubstitute !== undefined
+        ? Boolean(scheduleConfig.includeSubstitute)
+        : regularNonBakers.length >= 4 && regularNonBakers.length < 6
+
+    if (!subAlreadyExists && (shouldIncludeSubByDefault || regularNonBakers.length >= 4)) {
+      filtered.push({
+        name: substituteName,
+        norm: substituteNorm,
+        firstWord: subFirstWord,
+        role: 'Folguista (Cobertura 5x2)',
+        excludedByDefault: !shouldIncludeSubByDefault,
+        isSubstituteSlot: true
+      })
+    }
+
+    return filtered
+  }, [
+    employees,
+    activeEmployees,
+    contrachequeEmployees,
+    isForbiddenCrossStoreEmployee,
+    substituteName,
+    substituteNorm,
+    scheduleConfig?.includeSubstitute
+  ])
+
+  // Lista final das colaboradoras que entram na Escala 5x2 (5 meninas + Folguista, excluindo Padeiro)
   const rosterNames = useMemo(() => {
     const forceExcluded = new Set((scheduleConfig?.excludedRosterNorms || []).map(normalizePersonKey))
     const forceIncluded = new Set((scheduleConfig?.includedRosterNorms || []).map(normalizePersonKey))
@@ -133,15 +171,21 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   }, [allStoreCandidates, scheduleConfig?.excludedRosterNorms, scheduleConfig?.includedRosterNorms])
 
   const weeklyHoursCap = Number(scheduleConfig?.weeklyHoursCap) || 42
+  const storeCloseTime = STORE_CLOSE_OPTIONS.includes(scheduleConfig?.storeCloseTime)
+    ? scheduleConfig.storeCloseTime
+    : '21:00'
   const sundayMode = scheduleConfig?.sundayMode || 'until_21' // 'until_21' | 'until_15'
   const sundayCloseTime = scheduleConfig?.sundayCloseTime || '15:00'
-  const quietWeekday = Number(scheduleConfig?.quietWeekday) || 2 // 1=Terça, 2=Quarta, 3=Quinta
+  const quietWeekday = Number(scheduleConfig?.quietWeekday) || 2 // 1=Terça, 2=Quarta, 3=Quinta (apenas se tiver 5 pessoas)
   const employeeMeta = scheduleConfig?.employeeMeta || {}
-  const shiftsMap = useMemo(() => buildEffectiveShiftsMap(scheduleConfig), [scheduleConfig])
+  const shiftsMap = useMemo(
+    () => buildEffectiveShiftsMap({ ...scheduleConfig, storeCloseTime }),
+    [scheduleConfig, storeCloseTime]
+  )
 
   const rosterSignature = useMemo(
-    () => `v4_q${quietWeekday}_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|'),
-    [rosterNames, quietWeekday, sundayMode, sundayCloseTime]
+    () => `v5_c${storeCloseTime}_q${quietWeekday}_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|'),
+    [rosterNames, storeCloseTime, quietWeekday, sundayMode, sundayCloseTime]
   )
 
   const prevMonthKey = useMemo(() => getPrevMonthKey(selectedMonth), [selectedMonth])
@@ -212,6 +256,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         weeklyHoursCap,
         sundayMode,
         sundayCloseTime,
+        storeCloseTime,
         quietWeekday,
         prevMonthAssignments: rollingPrevAssign,
         existingAssignments: existingAssign,
@@ -238,6 +283,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     employeeMeta,
     shiftsMap,
     weeklyHoursCap,
+    storeCloseTime,
     sundayMode,
     sundayCloseTime,
     quietWeekday,
@@ -301,13 +347,14 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       weeklyHoursCap,
       sundayMode,
       sundayCloseTime,
+      storeCloseTime,
       quietWeekday,
       prevMonthAssignments: prevMonthDoc.assignments || {},
       existingAssignments: currentMonthDoc.assignments || {},
       preserveExcused: true
     })
 
-    // Também preenche dias da semana visível que pertençam ao mês vizinho (ex.: 30/11 na Semana 1 de Dezembro)
+    // Também preenche dias da semana visível que pertençam ao mês vizinho
     if (activeWeek) {
       const neighborMonths = new Set(
         activeWeek.days.map((d) => d.dateISO.slice(0, 7)).filter((mk) => mk !== selectedMonth)
@@ -321,6 +368,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
           weeklyHoursCap,
           sundayMode,
           sundayCloseTime,
+          storeCloseTime,
           quietWeekday
         })
         await saveWorkScheduleMonth(nmk, { assignments: nGen, rosterSignature, published: true })
@@ -335,51 +383,57 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     notify('✅ Escala reorganizada automaticamente com sucesso!')
   }
 
-  // Detecta se as funcionárias estão trabalhando abaixo das 42h/semana na semana ativa (perda de horas pagas!)
+  // Detecta se os turnos regulares M / T estão com menos de 42h/semana (perda de horas pagas)
   const underHoursSummary = useMemo(() => {
     if (!activeWeek || rosterNames.length === 0) return null
-    let sumMin = 0
-    let countEmp = 0
+    const mWeekly = computeShiftNetMinutes({ code: 'M' }, shiftsMap) * 5
+    const tWeekly = computeShiftNetMinutes({ code: 'T' }, shiftsMap) * 5
+    const targetMin = weeklyHoursCap * 60
+
+    let sumRegularMin = 0
+    let countRegularEmp = 0
     rosterNames.forEach((emp) => {
       let empMin = 0
-      let hasWork = false
+      let workDays = 0
+      let hasReducedSun = false
       activeWeek.days.forEach((d) => {
         const c = getCellForDate(emp, d.dateISO)
         if (c?.code && shiftsMap[c.code]?.isWork) {
-          hasWork = true
+          workDays++
+          if (c.code === 'DMC' || c.code === 'DM') hasReducedSun = true
           empMin += computeShiftNetMinutes(c, shiftsMap)
         }
       })
-      if (hasWork) {
-        sumMin += empMin
-        countEmp++
+      if (workDays === 5 && !hasReducedSun) {
+        sumRegularMin += empMin
+        countRegularEmp++
       }
     })
-    if (countEmp === 0) return null
-    const avgMin = Math.round(sumMin / countEmp)
-    const targetMin = weeklyHoursCap * 60
+
+    const avgMin = countRegularEmp > 0 ? Math.round(sumRegularMin / countRegularEmp) : Math.min(mWeekly, tWeekly)
     const lostMinPerEmp = Math.max(0, targetMin - avgMin)
     return {
       avgMin,
       targetMin,
       lostMinPerEmp,
-      isLosingHours: lostMinPerEmp >= 60 // perdendo >= 1h por funcionária na semana
+      isLosingHours: lostMinPerEmp >= 45 // alerta real se turnos regulares perderem >= 45min/sem
     }
   }, [activeWeek, rosterNames, scheduleByMonthMap, shiftsMap, weeklyHoursCap])
 
-  // Corrigir os turnos para 42h cravadas (05:40–15:04 e 11:36–21:00) e aplicar nos dias salvos imediatamente
-  async function handleFixToExact42h(targetCap = 42, nextQuietDay = quietWeekday) {
+  // Corrigir os turnos para 42h cravadas respeitando o horário de fechamento escolhido (21:00, 21:30 ou 22:00)
+  async function handleFixToExact42h(targetCap = 42, nextQuietDay = quietWeekday, nextCloseTime = storeCloseTime) {
     if (!canEdit) return
     const nextCfg = {
       ...scheduleConfig,
       weeklyHoursCap: targetCap,
+      storeCloseTime: nextCloseTime,
       quietWeekday: nextQuietDay,
-      customShifts: {} // zera customizações curtas e aplica os turnos exatos de 42h (8h24/dia)
+      customShifts: {} // zera customizações e aplica horários exatos de 42h (8h24/dia)
     }
     await saveScheduleConfig(nextCfg)
 
     const freshShifts = buildEffectiveShiftsMap(nextCfg)
-    const nextSig = `v4_q${nextQuietDay}_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
+    const nextSig = `v5_c${nextCloseTime}_q${nextQuietDay}_${sundayMode}_${sundayCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
     const monthsToRebuild = [selectedMonth]
     if (activeWeek) {
       activeWeek.days.forEach((d) => {
@@ -399,6 +453,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         weeklyHoursCap: targetCap,
         sundayMode,
         sundayCloseTime,
+        storeCloseTime: nextCloseTime,
         quietWeekday: nextQuietDay,
         prevMonthAssignments: rollingPrev,
         existingAssignments: scheduleByMonthMap[mk]?.assignments || {},
@@ -411,15 +466,69 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         published: true
       })
     }
-    notify(`⚖️ Turnos corrigidos para ${targetCap}h/sem (05:40–15:04 e 11:36–21:00) e Segunda com 4!`)
+    notify(`⚖️ Escala reconstruída para ${targetCap}h/sem (05:40 às ${nextCloseTime})!`)
+  }
+
+  async function handleChangeStoreCloseTime(newCloseTime) {
+    if (!canEdit || !STORE_CLOSE_OPTIONS.includes(newCloseTime)) return
+    await handleFixToExact42h(weeklyHoursCap, quietWeekday, newCloseTime)
   }
 
   async function handleChangeQuietWeekday(newQuietDay) {
     if (!canEdit) return
-    await handleFixToExact42h(weeklyHoursCap, newQuietDay)
+    await handleFixToExact42h(weeklyHoursCap, newQuietDay, storeCloseTime)
   }
 
-  // Alternar Modo de Domingo (21:00 vs Experimental até 15:00) e aplicar na hora!
+  // Renomear o funcionário Folguista (ou apelido substituto) mantendo toda a escala intacta!
+  async function handleRenameSubstitute(oldName, rawNewName) {
+    if (!canEdit) return
+    const cleanNew = String(rawNewName || '').trim().replace(/\s+/g, ' ')
+    if (!cleanNew) return
+    if (isForbiddenCrossStoreEmployee?.(cleanNew)) {
+      alert(`⚠️ "${cleanNew}" pertence ao cadastro de outra loja e não pode ser usado aqui.`)
+      return
+    }
+    const newNorm = normalizePersonKey(cleanNew)
+    const oldNorm = normalizePersonKey(oldName)
+    if (newNorm !== oldNorm && rosterNames.some((n) => normalizePersonKey(n) === newNorm)) {
+      alert(`Já existe "${cleanNew}" nesta escala.`)
+      return
+    }
+
+    const nextMeta = { ...employeeMeta }
+    if (nextMeta[oldName] && cleanNew !== oldName) {
+      nextMeta[cleanNew] = nextMeta[oldName]
+      delete nextMeta[oldName]
+    }
+
+    const nextRosterNames = rosterNames.map((n) => (n === oldName ? cleanNew : n))
+    const nextSig = `v5_c${storeCloseTime}_q${quietWeekday}_${sundayMode}_${sundayCloseTime}_` + nextRosterNames.map(normalizePersonKey).join('|')
+
+    await saveScheduleConfig({
+      ...scheduleConfig,
+      substituteName: cleanNew,
+      includeSubstitute: true,
+      employeeMeta: nextMeta
+    })
+
+    for (const docObj of workSchedulesAll || []) {
+      const mk = docObj.monthKey || docObj.id
+      if (!mk || !docObj.assignments?.[oldName]) continue
+      const nextAssign = JSON.parse(JSON.stringify(docObj.assignments))
+      nextAssign[cleanNew] = nextAssign[oldName]
+      delete nextAssign[oldName]
+      await saveWorkScheduleMonth(mk, {
+        assignments: nextAssign,
+        rosterSignature: nextSig,
+        published: true
+      })
+    }
+
+    setRenameModal(null)
+    notify(`✏️ "${oldName}" renomeado(a) para "${cleanNew}"!`)
+  }
+
+  // Alternar Modo de Domingo (Normal até storeCloseTime vs Experimental até 15:00) e aplicar na hora!
   async function handleSundayModeUpdate(nextMode, nextCloseTime = sundayCloseTime) {
     if (!canEdit) return
     const nextCfg = {
@@ -429,8 +538,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
     }
     await saveScheduleConfig(nextCfg)
 
-    const updatedShifts = buildEffectiveShiftsMap(nextCfg)
-    const nextSig = `v4_q${quietWeekday}_${nextMode}_${nextCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
+    const updatedShifts = buildEffectiveShiftsMap({ ...nextCfg, storeCloseTime })
+    const nextSig = `v5_c${storeCloseTime}_q${quietWeekday}_${nextMode}_${nextCloseTime}_` + rosterNames.map(normalizePersonKey).join('|')
     const monthsToRebuild = [selectedMonth]
     if (activeWeek) {
       activeWeek.days.forEach((d) => {
@@ -450,6 +559,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         weeklyHoursCap,
         sundayMode: nextMode,
         sundayCloseTime: nextCloseTime,
+        storeCloseTime,
         quietWeekday,
         prevMonthAssignments: rollingPrev,
         existingAssignments: scheduleByMonthMap[mk]?.assignments || {},
@@ -465,8 +575,8 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
 
     notify(
       nextMode === 'until_15'
-        ? `🧪 Domingo experimental ativado (05:40 às ${nextCloseTime} • 2 trabalham / 3 folgam)!`
-        : '🕘 Domingo até 21:00 ativado (1 Manhã + 1 Tarde • 3 folgam)!'
+        ? `🧪 Domingo experimental ativado (05:40 às ${nextCloseTime} • 3 trabalham / 3 folgam)!`
+        : `🕘 Domingo até ${storeCloseTime} ativado (3 trabalham / 3 folgam)!`
     )
   }
 
@@ -485,7 +595,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
       employeeMeta: nextMeta
     })
 
-    if (newShiftCode === 'FLEX' || rosterNames.length === 5) {
+    if (newShiftCode === 'FLEX' || rosterNames.length === 5 || rosterNames.length === 6) {
       const rebuilt = generateSmart5x2Month({
         monthKeyStr: selectedMonth,
         employeesList: rosterNames,
@@ -494,6 +604,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         weeklyHoursCap,
         sundayMode,
         sundayCloseTime,
+        storeCloseTime,
         quietWeekday,
         prevMonthAssignments: prevMonthDoc.assignments || {},
         existingAssignments: currentMonthDoc.assignments || {},
@@ -708,7 +819,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 <span>Escala 5x2 — {store?.shortName || storeLabel}</span>
               </h1>
               <p className="text-xs text-slate-500">
-                Funcionamento: <strong>05:40 às {sundayMode === 'until_15' ? `21:00 (Dom até ${sundayCloseTime})` : '21:00'}</strong> • {rosterNames.length >= 6 ? 'Cobertura em dupla em todos os turnos.' : '2 por turno na semana (com 5 pessoas falta 1 diária na semana/domingo).'}
+                Funcionamento: <strong>05:40 às {sundayMode === 'until_15' ? `${storeCloseTime} (Dom até ${sundayCloseTime})` : storeCloseTime}</strong> • {rosterNames.length >= 6 ? 'Cobertura em dupla na loja (Manhã + Tarde + Folguista).' : '2 por turno na semana (adicione o Folguista para cobertura total).'}
               </p>
             </div>
           </div>
@@ -792,40 +903,6 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 })()}
               </div>
             </div>
-
-            {rosterNames.length === 5 && (
-              <div className="rounded-2xl bg-indigo-50/70 border border-indigo-200 p-3.5 text-xs text-slate-800 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-black text-indigo-950 flex items-center gap-1.5">
-                    <span>📅</span>
-                    <span>Segunda-feira protegida com 4 funcionárias (2 Manhã + 2 Tarde)!</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] font-bold text-slate-600">Dia mais calmo (3 pessoas):</span>
-                    {[
-                      { val: 1, label: 'Terça' },
-                      { val: 2, label: 'Quarta' },
-                      { val: 3, label: 'Quinta' }
-                    ].map((opt) => (
-                      <button
-                        key={opt.val}
-                        onClick={() => handleChangeQuietWeekday(opt.val)}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer transition ${
-                          quietWeekday === opt.val
-                            ? 'bg-indigo-600 text-white shadow-2xs'
-                            : 'bg-white border border-indigo-200 text-indigo-800 hover:bg-indigo-100'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <p className="leading-relaxed text-slate-600">
-                  Com 5 funcionárias na 5×2 (25 diárias/sem), se <strong>Domingo tem 2</strong>, Segunda, Sexta, Sábado e 2 outros dias úteis ficam com <strong>4 pessoas (2+2)</strong> e apenas <strong>1 dia mais tranquilo da semana</strong> fica com 3 (ou contrate <strong>+1 Folguista só para o Domingo</strong> para ter 4 pessoas TODOS os 6 dias de Seg a Sáb).
-                </p>
-              </div>
-            )}
           </div>
         )}
 
@@ -881,11 +958,11 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                 </span>
               </div>
               <p className="text-xs text-rose-800 leading-relaxed">
-                Cada funcionária está perdendo cerca de <strong>{formatMinutesDuration(underHoursSummary.lostMinPerEmp)} por semana</strong> porque os turnos atuais (<strong>{shiftsMap.M.start}–{shiftsMap.M.end}</strong> e <strong>{shiftsMap.T.start}–{shiftsMap.T.end}</strong>) descontando 1h de almoço somam menos que 8h24/dia. Para fechar <strong>42h cravadas</strong> na 5×2, os turnos devem cruzar no horário do almoço: <strong>Manhã 05:40–15:04</strong> e <strong>Tarde 11:36–21:00</strong>.
+                Cada funcionária está perdendo cerca de <strong>{formatMinutesDuration(underHoursSummary.lostMinPerEmp)} por semana</strong> porque os turnos atuais (<strong>{shiftsMap.M.start}–{shiftsMap.M.end}</strong> e <strong>{shiftsMap.T.start}–{shiftsMap.T.end}</strong>) descontando 1h de almoço somam menos que 8h24/dia. Para fechar <strong>42h cravadas</strong> na 5×2 com fechamento às {storeCloseTime}, os turnos devem cruzar no almoço: <strong>Manhã {getDefaultShiftsForRegime(42, sundayCloseTime, storeCloseTime).M.start}–{getDefaultShiftsForRegime(42, sundayCloseTime, storeCloseTime).M.end}</strong> e <strong>Tarde {getDefaultShiftsForRegime(42, sundayCloseTime, storeCloseTime).T.start}–{storeCloseTime}</strong>.
               </p>
             </div>
             <button
-              onClick={() => handleFixToExact42h(42, quietWeekday)}
+              onClick={() => handleFixToExact42h(42, quietWeekday, storeCloseTime)}
               className="shrink-0 px-5 py-3 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs sm:text-sm shadow-lg cursor-pointer transition"
             >
               ⚖️ Ajustar p/ 42h Cravadas Agora
@@ -893,22 +970,57 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
           </div>
         )}
 
-        {/* PAINEL DE FUNCIONAMENTO & CAMPO EXPERIMENTAL DO DOMINGO */}
+        {/* PAINEL DE FUNCIONAMENTO (21:00 / 21:30 / 22:00) & SIMULADOR DE DOMINGO */}
         {canEdit && (
-          <div className="bg-white rounded-3xl border border-slate-200 p-4 sm:p-5 space-y-3 print:hidden">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="bg-white rounded-3xl border border-slate-200 p-4 sm:p-5 space-y-4 print:hidden">
+            {/* 1. Horário de Fechamento da Loja */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-100">
               <div>
                 <div className="text-xs font-black uppercase tracking-wider text-indigo-600">
-                  ⚙️ Simulador de Domingo — {store?.shortName || storeLabel} (Seg a Sáb: 05:40 às 21:00)
+                  🕘 Horário de Fechamento da Loja — Abertura fixa às 05:40 (42h/sem)
                 </div>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  A regulamentação 5x2 <strong>permite os dois formatos abaixo</strong> (nos dois casos trabalham <strong>apenas 2 funcionárias no domingo</strong> e <strong>3 folgam automaticamente</strong>, sem nunca repetir 2 domingos seguidos):
+                  Escolha até que horas a loja funciona. O turno da Tarde se recalcula sozinho para fechar <strong>8h24/dia (42h/sem)</strong> sem deixar ninguém abaixo da carga!
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {STORE_CLOSE_OPTIONS.map((closeOpt) => {
+                  const previewT = getDefaultShiftsForRegime(weeklyHoursCap, sundayCloseTime, closeOpt).T
+                  const isActive = storeCloseTime === closeOpt
+                  return (
+                    <button
+                      key={closeOpt}
+                      onClick={() => handleChangeStoreCloseTime(closeOpt)}
+                      className={`px-3.5 py-2 rounded-2xl border-2 text-left transition cursor-pointer ${
+                        isActive
+                          ? 'border-indigo-600 bg-indigo-600 text-white shadow-sm'
+                          : 'border-slate-200 bg-slate-50 hover:border-indigo-300 text-slate-800'
+                      }`}
+                    >
+                      <div className="text-xs font-black">Fecha às {closeOpt}</div>
+                      <div className={`text-[10px] font-semibold ${isActive ? 'text-indigo-100' : 'text-slate-500'}`}>
+                        Tarde {previewT.start}–{closeOpt}
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* 2. Simulador de Domingo */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-black uppercase tracking-wider text-slate-700">
+                  ☀️ Regra do Domingo ({rosterNames.length >= 6 ? '3 trabalham e 3 folgam automaticamente' : '2 trabalham e 3 folgam'})
+                </div>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  A regulamentação 5x2 <strong>permite os dois formatos abaixo</strong> (com revezamento 1 domingo sim / 1 não para toda a equipe):
                 </p>
               </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {/* OPÇÃO 1: DOMINGO NORMAL ATÉ 21:00 */}
+              {/* OPÇÃO 1: DOMINGO NORMAL ATÉ O FECHAMENTO */}
               <div
                 onClick={() => sundayMode !== 'until_21' && handleSundayModeUpdate('until_21')}
                 className={`rounded-2xl border-2 p-3.5 cursor-pointer transition ${
@@ -919,7 +1031,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-black text-sm text-slate-900">
-                    🕘 Domingo Normal: 05:40 às 21:00
+                    🕘 Domingo Normal: 05:40 às {storeCloseTime}
                   </span>
                   <span
                     className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
@@ -932,7 +1044,11 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                   </span>
                 </div>
                 <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                  Trabalham <strong>2 no domingo</strong> (<strong>1 na Manhã</strong> 05:40–15:04 + <strong>1 na Tarde</strong> 11:36–21:00, juntas no almoço) e <strong>3 folgam automaticamente</strong>.
+                  {rosterNames.length >= 6 ? (
+                    <>Trabalham <strong>3 no domingo</strong> (Manhã {shiftsMap.M.start}–{shiftsMap.M.end} + Tarde {shiftsMap.T.start}–{storeCloseTime}) com <strong>42h00 cravadas na semana</strong> e <strong>3 folgam automaticamente</strong>.</>
+                  ) : (
+                    <>Trabalham <strong>2 no domingo</strong> (1 Manhã + 1 Tarde {shiftsMap.T.start}–{storeCloseTime}) e <strong>3 folgam automaticamente</strong>.</>
+                  )}
                 </p>
               </div>
 
@@ -970,7 +1086,11 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                   </span>
                 </div>
                 <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                  As <strong>2 funcionárias do domingo</strong> entram às <strong>05:40</strong> e encerram às <strong>{sundayCloseTime}</strong>, enquanto as outras <strong>3 folgam automaticamente</strong>.
+                  {rosterNames.length >= 6 ? (
+                    <><strong>2 abrem</strong> (05:40–{sundayCloseTime}) + <strong>1 cobertura</strong> ({shiftsMap.DMC.start}–{sundayCloseTime}) = <strong>zero minutos sozinha</strong> e <strong>3 folgam automaticamente</strong>.</>
+                  ) : (
+                    <>As <strong>2 funcionárias do domingo</strong> entram às <strong>05:40</strong> e encerram às <strong>{sundayCloseTime}</strong>, enquanto as outras <strong>3 folgam automaticamente</strong>.</>
+                  )}
                 </p>
               </div>
             </div>
@@ -1149,7 +1269,18 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                       <tr key={empName} className={isMe ? 'bg-indigo-50/40' : 'hover:bg-slate-50/60'}>
                         {/* Nome + Escolha Simples do Turno Padrão */}
                         <td className="sticky left-0 z-10 bg-white px-4 py-3 border-r border-slate-200">
-                          <div className="font-black text-sm text-slate-900">{empName}</div>
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="font-black text-sm text-slate-900 truncate">{empName}</span>
+                            {canEdit && normalizePersonKey(empName) === substituteNorm && (
+                              <button
+                                onClick={() => setRenameModal({ currentName: empName, draft: empName })}
+                                className="px-2 py-0.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-black cursor-pointer shrink-0"
+                                title="Alterar nome do Folguista"
+                              >
+                                ✏️ Renomear
+                              </button>
+                            )}
+                          </div>
                           {canEdit ? (
                             <select
                               value={savedShift}
@@ -1243,7 +1374,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                       })
                       if (!d.isSunday && (mCount < 2 || tCount < 2)) soloRisk = true
                       if (d.isSunday && sundayMode === 'until_15' && working < 3) soloRisk = true
-                      if (d.isSunday && sundayMode !== 'until_15' && (mCount < 2 || tCount < 2)) soloRisk = true
+                      const isLegalSun6 = d.isSunday && sundayMode !== 'until_15' && rosterNames.length === 6 && working === 3
 
                       return (
                         <td
@@ -1261,7 +1392,11 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                               : `🌅 ${mCount} Manhã • 🌙 ${tCount} Tarde`}
                           </div>
                           <div className="text-[10px] text-slate-400">
-                            {soloRisk ? '(turno c/ 1 só)' : `(${off} de folga)`}
+                            {soloRisk
+                              ? '(turno c/ 1 só)'
+                              : isLegalSun6
+                              ? `(${off} folgam • 50% Art.386)`
+                              : `(${off} de folga)`}
                           </div>
                         </td>
                       )
@@ -1470,9 +1605,29 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                     className="flex items-center justify-between px-4 py-3 bg-white hover:bg-slate-50 cursor-pointer"
                   >
                     <div>
-                      <div className="font-black text-sm text-slate-900">{cand.name}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-black text-sm text-slate-900">{cand.name}</span>
+                        {cand.isSubstituteSlot && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.preventDefault()
+                              ev.stopPropagation()
+                              setShowRosterModal(false)
+                              setRenameModal({ currentName: cand.name, draft: cand.name })
+                            }}
+                            className="px-2 py-0.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-black cursor-pointer"
+                          >
+                            ✏️ Renomear
+                          </button>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-500">
-                        {cand.excludedByDefault ? '🍞 Padeiro (fora desta escala)' : '🛍️ Equipe da Loja'}
+                        {cand.isSubstituteSlot
+                          ? '🆕 Vaga de Folguista (você pode renomear quando quiser)'
+                          : cand.excludedByDefault
+                          ? '🍞 Padeiro (fora desta escala)'
+                          : '🛍️ Equipe da Loja'}
                       </div>
                     </div>
                     <input
@@ -1491,6 +1646,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
                         }
                         await saveScheduleConfig({
                           ...scheduleConfig,
+                          ...(cand.isSubstituteSlot ? { includeSubstitute: checked } : {}),
                           excludedRosterNorms: Array.from(prevEx),
                           includedRosterNorms: Array.from(prevIn)
                         })
@@ -1515,11 +1671,69 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
         </div>
       )}
 
+      {/* MODAL SIMPLES PARA RENOMEAR O FOLGUISTA */}
+      {renameModal && canEdit && (
+        <div
+          onClick={() => setRenameModal(null)}
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-black text-slate-900">✏️ Renomear Colaborador</h3>
+              <button
+                onClick={() => setRenameModal(null)}
+                className="w-8 h-8 rounded-full bg-slate-100 font-bold text-slate-600 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1.5">
+                Novo nome na escala (ex.: Maria, Ana...):
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={renameModal.draft}
+                onChange={(e) => setRenameModal((prev) => ({ ...prev, draft: e.target.value }))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleRenameSubstitute(renameModal.currentName, renameModal.draft)
+                }}
+                className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-bold text-slate-900"
+                placeholder="Digite o nome..."
+              />
+              <p className="text-[11px] text-slate-500 mt-1.5">
+                Os dias e folgas já preenchidos serão transferidos automaticamente para o novo nome.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setRenameModal(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={() => handleRenameSubstitute(renameModal.currentName, renameModal.draft)}
+                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer"
+              >
+                Salvar Nome
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL SIMPLES PARA AJUSTAR OS HORÁRIOS DE ENTRADA E SAÍDA DA LOJA */}
       {showHoursModal && canEdit && (
         <SimpleHoursModal
           shiftsMap={shiftsMap}
           weeklyHoursCap={weeklyHoursCap}
+          storeCloseTime={storeCloseTime}
+          sundayCloseTime={sundayCloseTime}
           onClose={() => setShowHoursModal(false)}
           onSave={async (customShifts) => {
             const nextCfg = {
@@ -1567,7 +1781,7 @@ export default function WorkSchedule({ onBack, readOnly = false }) {
   )
 }
 
-function SimpleHoursModal({ shiftsMap, weeklyHoursCap = 42, onClose, onSave }) {
+function SimpleHoursModal({ shiftsMap, weeklyHoursCap = 42, storeCloseTime = '21:00', sundayCloseTime = '15:00', onClose, onSave }) {
   const [form, setForm] = useState({
     M: { start: shiftsMap.M.start, end: shiftsMap.M.end, breakMin: shiftsMap.M.breakMin ?? 60 },
     T: { start: shiftsMap.T.start, end: shiftsMap.T.end, breakMin: shiftsMap.T.breakMin ?? 60 },
@@ -1593,7 +1807,7 @@ function SimpleHoursModal({ shiftsMap, weeklyHoursCap = 42, onClose, onSave }) {
   }
 
   function applyExactRegime(cap) {
-    const defaults = getDefaultShiftsForRegime(cap)
+    const defaults = getDefaultShiftsForRegime(cap, sundayCloseTime, storeCloseTime)
     setForm({
       M: { start: defaults.M.start, end: defaults.M.end, breakMin: defaults.M.breakMin },
       T: { start: defaults.T.start, end: defaults.T.end, breakMin: defaults.T.breakMin },
@@ -1633,7 +1847,7 @@ function SimpleHoursModal({ shiftsMap, weeklyHoursCap = 42, onClose, onSave }) {
             onClick={() => applyExactRegime(42)}
             className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer"
           >
-            ⚖️ Preencher 42h Exatas (05:40–15:04 e 11:36–21:00)
+            ⚖️ Preencher 42h Exatas (Fecha {storeCloseTime})
           </button>
           <button
             type="button"

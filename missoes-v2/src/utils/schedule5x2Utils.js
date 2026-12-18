@@ -62,23 +62,29 @@ export function formatMinutesDuration(mins) {
   return `${h}h${String(rem).padStart(2, '0')}`
 }
 
-export function getDefaultShiftsForRegime(weeklyHours = 42, sundayCloseHHMM = '15:00') {
+export const STORE_CLOSE_OPTIONS = ['21:00', '21:30', '22:00']
+
+export function getDefaultShiftsForRegime(
+  weeklyHours = 42,
+  sundayCloseHHMM = '15:00',
+  storeCloseHHMM = '21:00'
+) {
   const regime = LEGAL_REGIMES_5X2[weeklyHours] || LEGAL_REGIMES_5X2[42]
   const workMin = regime.dailyMinutes // 504 (8h24), 480 (8h00), or 528 (8h48)
   const breakMin = 60
   const spanMin = workMin + breakMin
 
-  // Funcionamento Loja Maná: Domingo a Domingo das 05:40 às 21:00
+  // Funcionamento Loja Maná: abertura 05:40, fechamento configurável (21:00, 21:30 ou 22:00)
   const openStartMin = 5 * 60 + 40 // 05:40
-  const closeEndMin = 21 * 60 // 21:00
-  const closeStartMin = closeEndMin - spanMin // 11:36 (para 42h / 8h24 + 1h intervalo)
+  const closeEndMin = hhmmToMinutes(storeCloseHHMM) ?? (21 * 60)
+  const closeStartMin = closeEndMin - spanMin // 11:36 (21:00), 12:06 (21:30) ou 12:36 (22:00)
 
   // Turno Experimental de Domingo Reduzido (ex.: 05:40 às 15:00)
   const sunEndMin = hhmmToMinutes(sundayCloseHHMM) ?? (15 * 60)
   const sunSpan = Math.max(0, sunEndMin - openStartMin)
   const sunBreak = sunSpan > 360 ? 60 : sunSpan > 240 ? 15 : 0
-  // Turno Cobertura de Domingo (6h finais para cobrir os 2 almoços sem ninguém ficar sozinho!)
-  const sunCoverStartMin = Math.max(openStartMin, sunEndMin - 360)
+  // Turno Cobertura de Domingo (ex. 09:10–15:00: garante >=11h10 de descanso mesmo após fechar às 22:00!)
+  const sunCoverStartMin = Math.max(openStartMin, sunEndMin - 350)
   const sunCoverBreak = (sunEndMin - sunCoverStartMin) > 360 ? 60 : 15
 
   return {
@@ -224,7 +230,8 @@ export function getDefaultShiftsForRegime(weeklyHours = 42, sundayCloseHHMM = '1
 export function buildEffectiveShiftsMap(scheduleConfig = {}) {
   const weeklyHours = Number(scheduleConfig?.weeklyHoursCap) || 42
   const sundayCloseHHMM = scheduleConfig?.sundayCloseTime || '15:00'
-  const defaults = getDefaultShiftsForRegime(weeklyHours, sundayCloseHHMM)
+  const storeCloseHHMM = scheduleConfig?.storeCloseTime || '21:00'
+  const defaults = getDefaultShiftsForRegime(weeklyHours, sundayCloseHHMM, storeCloseHHMM)
   const custom = scheduleConfig?.customShifts || {}
   const merged = {}
   Object.keys(defaults).forEach((code) => {
@@ -507,34 +514,59 @@ export function generateSmart5x2Month({
   weeklyHoursCap = 42,
   sundayMode = 'until_21', // 'until_21' | 'until_15'
   sundayCloseTime = '15:00',
-  quietWeekday = 2, // 1=Terça, 2=Quarta, 3=Quinta (Segunda SEMPRE fica com 4!)
+  storeCloseTime = '21:00',
+  quietWeekday = 2, // 1=Terça, 2=Quarta, 3=Quinta (apenas para equipe de 5)
   prevMonthAssignments = {},
   existingAssignments = {},
   preserveExcused = true
 }) {
-  const effectiveShifts = shiftsMap || getDefaultShiftsForRegime(weeklyHoursCap, sundayCloseTime)
+  const effectiveShifts = shiftsMap || getDefaultShiftsForRegime(weeklyHoursCap, sundayCloseTime, storeCloseTime)
   const monthDays = getMonthDays(monthKeyStr)
   const weeks = getWeeksTouchingMonth(monthKeyStr)
 
   const anchorMonMs = parseISODateUTC('2026-01-05').getTime()
   const msPerWeek = 7 * 24 * 60 * 60 * 1000
 
-  // MODO ESPECIAL ZERO HORÁRIO SOZINHA PARA 6 COLABORADORAS (3 Manhã + 3 Tarde)
+  // MODO ESPECIAL ZERO HORÁRIO SOZINHA PARA 6 COLABORADORAS (3 Manhã + 3 Tarde / Folguista)
   if (employeesList.length === 6) {
     const pool = [...employeesList]
-    const takeOne = (predicate) => {
+    const takePreferred = (predicate) => {
       const i = pool.findIndex(predicate)
       if (i >= 0) return pool.splice(i, 1)[0]
-      return pool.shift()
+      return null
     }
-    const finalSlots = [
-      takeOne(n => employeeMeta[n]?.defaultShift === 'M'),
-      takeOne(n => employeeMeta[n]?.defaultShift === 'M'),
-      takeOne(n => employeeMeta[n]?.defaultShift === 'M'),
-      takeOne(n => employeeMeta[n]?.defaultShift === 'T'),
-      takeOne(n => employeeMeta[n]?.defaultShift === 'T'),
-      pool[0]
-    ]
+
+    const mSlots = []
+    const tSlots = []
+
+    // 1. Aloca quem escolheu Manhã fixa (até 3) e quem escolheu Tarde fixa (até 3)
+    for (let k = 0; k < 3; k++) {
+      const pickM = takePreferred(n => employeeMeta[n]?.defaultShift === 'M')
+      if (pickM) mSlots.push(pickM)
+      const pickT = takePreferred(n => employeeMeta[n]?.defaultShift === 'T')
+      if (pickT) tSlots.push(pickT)
+    }
+
+    // 2. Se houver Folguista sem preferência fixa, reserva para cobrir Tarde (slot 5)
+    const subSlot = takePreferred(n => /folguist/i.test(n) && employeeMeta[n]?.defaultShift !== 'M')
+
+    // 3. Preenche vagas restantes da Manhã com quem não é Tarde fixa (ex.: Curinga)
+    while (mSlots.length < 3 && pool.length > 0) {
+      mSlots.push(pool.shift())
+    }
+    while (tSlots.length < 3 && pool.length > 0) {
+      tSlots.push(pool.shift())
+    }
+    if (subSlot) {
+      if (tSlots.length < 3) tSlots.push(subSlot)
+      else mSlots.push(subSlot)
+    }
+    while (pool.length > 0) {
+      if (mSlots.length < 3) mSlots.push(pool.shift())
+      else tSlots.push(pool.shift())
+    }
+
+    const finalSlots = [...mSlots.slice(0, 3), ...tSlots.slice(0, 3)]
 
     const out6 = {}
     finalSlots.forEach((empName) => { out6[empName] = {} })
